@@ -28,6 +28,7 @@ pub enum Status {
     Running,
     Done,
     Failed,
+    #[allow(dead_code)]
     Skipped,
     Interrupted,
 }
@@ -43,6 +44,7 @@ impl Status {
             Status::Interrupted => "interrupted",
         }
     }
+    #[allow(dead_code)]
     pub fn parse(s: &str) -> Option<Status> {
         Some(match s {
             "pending" => Status::Pending,
@@ -208,6 +210,7 @@ impl Journal {
     }
 
     /// Next step name to execute, if any.
+    #[allow(dead_code)]
     pub fn next_step(job: &Json) -> Option<(usize, String, Json)> {
         let steps = job.get("steps")?.as_arr()?;
         for (i, step) in steps.iter().enumerate() {
@@ -398,6 +401,7 @@ pub fn job_summary(job: &Json) -> Json {
 }
 
 /// A helper for callers that want to run a job's steps with a closure.
+#[allow(dead_code)]
 pub fn run_pending<F>(journal: &Journal, id: &str, mut run: F) -> Result<Json>
 where
     F: FnMut(&str, &Json) -> Result<Option<String>>,

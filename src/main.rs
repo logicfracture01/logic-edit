@@ -4,7 +4,9 @@ mod cli;
 mod journal;
 mod json;
 mod limits;
+mod media;
 mod project;
+mod render;
 mod util;
 
 use json::Json;

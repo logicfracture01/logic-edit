@@ -111,6 +111,7 @@ impl Json {
         self
     }
 
+    #[allow(dead_code)]
     pub fn remove(&mut self, key: &str) -> Option<Json> {
         if let Json::Obj(m) = self {
             if let Some(pos) = m.iter().position(|(k, _)| k == key) {

@@ -1,0 +1,885 @@
+//! Timeline compositor and frame writers.
+//!
+//! Supported outputs (chosen by extension, never by guessing):
+//!   .png .bmp .ppm   one composited frame at --time
+//!   .apng            animated PNG
+//!   .avi             uncompressed RGB AVI
+//!   <dir>/ or %d     PNG frame sequence (resumable: intact frames are kept)
+//!
+//! Still clips (colour/image) are fully composited with fit, position, scale,
+//! opacity, rotation and linear keyframes. Moving-picture decode is the next
+//! engine slice and reports E_MEDIA rather than producing a broken file.
+
+use crate::json::Json;
+use crate::journal::{Journal, Status};
+use crate::limits::LimitPlan;
+use crate::media::apng::ApngAnimation;
+use crate::media::avi::AviWriter;
+use crate::media::{self, png, Fit, Image};
+use crate::project::{clip_duration, Project};
+use crate::util::{parse_time, round, LogicError, Result};
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug)]
+pub struct RenderOptions {
+    pub out: String,
+    pub time: f64,
+    pub from: f64,
+    pub to: f64,
+    pub fit: Fit,
+    pub overwrite: bool,
+}
+
+impl RenderOptions {
+    pub fn from_flags(out: &str) -> RenderOptions {
+        RenderOptions {
+            out: out.to_string(),
+            time: 0.0,
+            from: 0.0,
+            to: f64::NAN,
+            fit: Fit::Contain,
+            overwrite: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Format {
+    Png,
+    Bmp,
+    Ppm,
+    Apng,
+    Avi,
+    Sequence,
+}
+
+fn format_for(out: &str) -> Result<Format> {
+    if out.contains("%d") || out.ends_with('/') || Path::new(out).extension().is_none() {
+        return Ok(Format::Sequence);
+    }
+    let ext = Path::new(out)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    Ok(match ext.as_str() {
+        "png" => Format::Png,
+        "bmp" => Format::Bmp,
+        "ppm" | "pgm" => Format::Ppm,
+        "apng" => Format::Apng,
+        "avi" => Format::Avi,
+        "mp4" | "mov" | "mkv" | "webm" => {
+            return Err(LogicError::new(
+                "E_FORMAT",
+                format!(
+                    "{} needs an H.264/VP9 encoder, which this build does not have yet; use .apng or .avi (see AGENT.md)",
+                    ext
+                ),
+            ))
+        }
+        _ => Format::Sequence,
+    })
+}
+
+pub struct RenderReport {
+    pub output: String,
+    pub frames: u64,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub format: String,
+    pub seconds: f64,
+}
+
+impl RenderReport {
+    pub fn to_json(&self) -> Json {
+        let mut j = Json::obj();
+        j.set("output", Json::str(self.output.clone()));
+        j.set("format", Json::str(self.format.clone()));
+        j.set("frames", Json::Int(self.frames as i64));
+        j.set("width", Json::Int(self.width as i64));
+        j.set("height", Json::Int(self.height as i64));
+        j.set("fps", Json::num(self.fps));
+        j.set("duration", Json::num(self.seconds));
+        j.set("bytes", Json::Int(file_size(&self.output)));
+        j
+    }
+}
+
+fn file_size(path: &str) -> i64 {
+    fs::metadata(path).map(|m| m.len() as i64).unwrap_or(0)
+}
+
+pub fn render(project: &Project, opts: &RenderOptions, limits: &LimitPlan, progress: bool) -> Result<RenderReport> {
+    let format = format_for(&opts.out)?;
+    let width = project.width().round().max(1.0) as u32;
+    let height = project.height().round().max(1.0) as u32;
+    let fps = project.fps();
+    if !(fps > 0.0) {
+        return Err(LogicError::invalid("project.fps must be > 0"));
+    }
+    let total = project.duration();
+    if total <= 0.0 {
+        return Err(LogicError::invalid("timeline is empty: nothing to render"));
+    }
+    let from = opts.from.max(0.0).min(total);
+    let to = if opts.to.is_nan() { total } else { opts.to.min(total) };
+    if to <= from {
+        return Err(LogicError::invalid("render range is empty"));
+    }
+
+    let out_path = project.resolve(&opts.out);
+    if !matches!(format, Format::Sequence) && out_path.exists() && !opts.overwrite {
+        return Err(LogicError::conflict(format!(
+            "output exists: {} (pass --force to overwrite)",
+            out_path.display()
+        )));
+    }
+
+    let state = project.dir.join(crate::project::STATE_DIR);
+    let journal = Journal::new(&state);
+    let mut plan = Json::obj();
+    plan.set("output", Json::str(out_path.to_string_lossy().to_string()));
+    plan.set("width", Json::Int(width as i64));
+    plan.set("height", Json::Int(height as i64));
+    plan.set("fps", Json::num(fps));
+    plan.set("from", Json::num(from));
+    plan.set("to", Json::num(to));
+    plan.set("limits", limits.to_json());
+    let job = journal.create("render", plan, &["composite", "finish"])?;
+    let job_id = job.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    journal.start(&job_id)?;
+    journal.mark_step(&job_id, 0, Status::Running, None, None)?;
+
+    let started = std::time::Instant::now();
+    let result = match format {
+        Format::Png | Format::Bmp | Format::Ppm => {
+            render_single(project, opts, format, width, height, total)
+        }
+        Format::Apng => render_apng(project, opts, width, height, fps, from, to, progress),
+        Format::Avi => render_avi(project, opts, width, height, fps, from, to, progress),
+        Format::Sequence => render_sequence(project, opts, width, height, fps, from, to, progress),
+    };
+
+    let seconds = round(started.elapsed().as_secs_f64());
+    match result {
+        Ok((frames, format_name)) => {
+            journal.mark_step(&job_id, 0, Status::Done, Some(&out_path.to_string_lossy()), None)?;
+            journal.mark_step(&job_id, 1, Status::Done, None, None)?;
+            let mut summary = Json::obj();
+            summary.set("frames", Json::Int(frames as i64));
+            summary.set("seconds", Json::num(seconds));
+            summary.set("format", Json::str(format_name.clone()));
+            journal.finish(&job_id, Status::Done, Some(summary), None)?;
+            Ok(RenderReport {
+                output: out_path.to_string_lossy().to_string(),
+                frames,
+                width,
+                height,
+                fps,
+                format: format_name,
+                seconds,
+            })
+        }
+        Err(e) => {
+            let _ = journal.mark_step(&job_id, 0, Status::Failed, None, Some(&e.message));
+            let _ = journal.finish(&job_id, Status::Failed, None, Some(&e.message));
+            Err(e)
+        }
+    }
+}
+
+fn render_single(
+    project: &Project,
+    opts: &RenderOptions,
+    format: Format,
+    width: u32,
+    height: u32,
+    total: f64,
+) -> Result<(u64, String)> {
+    let t = opts.time.clamp(0.0, (total - 1e-6).max(0.0));
+    let frame = composite_frame(project, t, width, height, opts.fit, &mut Cache::new())?;
+    let out = project.resolve(&opts.out);
+    let data = match format {
+        Format::Png => png::encode(&frame)?,
+        Format::Bmp => media::bmp::encode(&frame),
+        _ => media::pnm::encode_ppm(&frame),
+    };
+    write_atomic(&out, &data)?;
+    let name = match format {
+        Format::Png => "png",
+        Format::Bmp => "bmp",
+        _ => "ppm",
+    };
+    Ok((1, name.to_string()))
+}
+
+struct Cache {
+    images: HashMap<String, Image>,
+}
+
+impl Cache {
+    fn new() -> Cache {
+        Cache {
+            images: HashMap::new(),
+        }
+    }
+    fn image(&mut self, path: &str) -> Result<Image> {
+        if let Some(img) = self.images.get(path) {
+            return Ok(img.clone());
+        }
+        let img = media::load(path)?;
+        self.images.insert(path.to_string(), img.clone());
+        Ok(img)
+    }
+}
+
+/// Composite one frame at absolute timeline time `t`.
+fn composite_frame(
+    project: &Project,
+    t: f64,
+    width: u32,
+    height: u32,
+    fit: Fit,
+    cache: &mut Cache,
+) -> Result<Image> {
+    let bg = media::parse_color(
+        project
+            .data
+            .get("background")
+            .and_then(|v| v.as_str())
+            .unwrap_or("#000000"),
+    )
+    .unwrap_or([0, 0, 0, 255]);
+    let mut canvas = Image::filled(width, height, bg);
+
+    let clips = project.timeline();
+    let mut start = 0.0;
+    let mut hit: Option<(usize, f64)> = None;
+    for (i, clip) in clips.iter().enumerate() {
+        let dur = clip_duration(clip);
+        if t >= start && t < start + dur {
+            hit = Some((i, t - start));
+            break;
+        }
+        start += dur;
+    }
+    let Some((index, local)) = hit else {
+        return Ok(canvas);
+    };
+    let clip = &clips[index];
+    let layer = render_clip(project, clip, local, width, height, fit, cache)?;
+    for (dst, src) in canvas.pixels.chunks_exact_mut(4).zip(layer.pixels.chunks_exact(4)) {
+        media::blend(dst, [src[0], src[1], src[2], src[3]]);
+    }
+    Ok(canvas)
+}
+
+fn render_clip(
+    project: &Project,
+    clip: &Json,
+    local: f64,
+    width: u32,
+    height: u32,
+    fit: Fit,
+    cache: &mut Cache,
+) -> Result<Image> {
+    let ty = clip.get("type").and_then(|v| v.as_str()).unwrap_or("video");
+    let tr = clip.get("transform");
+    let scale = transform_number(tr, "scale", local).unwrap_or(1.0).max(0.0001);
+    let opacity = transform_number(tr, "opacity", local).unwrap_or(1.0).clamp(0.0, 1.0);
+    let rotate = transform_number(tr, "rotate", local).unwrap_or(0.0);
+
+    let mut layer = Image::new(width, height);
+    match ty {
+        "color" => {
+            let raw = clip
+                .get("color")
+                .and_then(|v| v.as_str())
+                .or_else(|| clip.get("src").and_then(|v| v.as_str()))
+                .unwrap_or("#000000");
+            let c = media::parse_color(raw)?;
+            let (rw, rh) = fitted_size_scaled(width, height, scale);
+            let (x, y) = position(tr, width, height, rw, rh, local);
+            let mut solid = Image::filled(rw, rh, c);
+            apply_opacity(&mut solid, opacity);
+            blit_layer(&mut layer, &solid, x, y, rotate, width, height);
+        }
+        "image" => {
+            let src = clip.get("src").and_then(|v| v.as_str()).unwrap_or("");
+            if src.is_empty() {
+                return Err(LogicError::invalid("image clip has no src"));
+            }
+            let path = project.resolve(src);
+            let image = cache.image(&path.to_string_lossy())?;
+            let (w, h) = media::fitted_size(image.width, image.height, width, height, fit);
+            let w = ((w as f64 * scale).round() as u32).max(1);
+            let h = ((h as f64 * scale).round() as u32).max(1);
+            let (x, y) = position(tr, width, height, w, h, local);
+            let mut scaled = Image::new(w, h);
+            media::blit(&mut scaled, &image, 0, 0, w, h, 1.0);
+            apply_opacity(&mut scaled, opacity);
+            blit_layer(&mut layer, &scaled, x, y, rotate, width, height);
+        }
+        "video" => {
+            let src = clip.get("src").and_then(|v| v.as_str()).unwrap_or("");
+            return Err(LogicError::new(
+                "E_MEDIA",
+                format!(
+                    "video decode is the next engine slice; {} is not decoded yet (still clips render today)",
+                    src
+                ),
+            ));
+        }
+        other => {
+            return Err(LogicError::invalid(format!(
+                "unknown clip type \"{}\"",
+                other
+            )))
+        }
+    }
+    Ok(layer)
+}
+
+fn fitted_size_scaled(width: u32, height: u32, scale: f64) -> (u32, u32) {
+    (
+        ((width as f64 * scale).round() as u32).max(1),
+        ((height as f64 * scale).round() as u32).max(1),
+    )
+}
+
+fn apply_opacity(img: &mut Image, opacity: f64) {
+    if opacity >= 1.0 {
+        return;
+    }
+    for px in img.pixels.chunks_exact_mut(4) {
+        px[3] = (px[3] as f64 * opacity).round() as u8;
+    }
+}
+
+fn blit_layer(dst: &mut Image, src: &Image, x: i32, y: i32, rotate: f64, width: u32, height: u32) {
+    if rotate.abs() < 0.0001 {
+        media::blit(dst, src, x, y, src.width, src.height, 1.0);
+        return;
+    }
+    // Rotate around the source centre into a canvas-sized layer, then blit.
+    let rotated = rotate_image(src, rotate);
+    let ox = x + src.width as i32 / 2 - width as i32 / 2;
+    let oy = y + src.height as i32 / 2 - height as i32 / 2;
+    media::blit(dst, &rotated, ox, oy, rotated.width, rotated.height, 1.0);
+}
+
+fn rotate_image(src: &Image, degrees: f64) -> Image {
+    let w = src.width;
+    let h = src.height;
+    let mut out = Image::new(w, h);
+    let rad = degrees.to_radians();
+    let (sin, cos) = rad.sin_cos();
+    let cx = w as f64 / 2.0;
+    let cy = h as f64 / 2.0;
+    for y in 0..h {
+        for x in 0..w {
+            let dx = x as f64 + 0.5 - cx;
+            let dy = y as f64 + 0.5 - cy;
+            // Inverse rotation (screen y grows down).
+            let sx = cos * dx - sin * dy + cx - 0.5;
+            let sy = sin * dx + cos * dy + cy - 0.5;
+            if sx >= -0.5 && sy >= -0.5 && sx < w as f64 - 0.5 && sy < h as f64 - 0.5 {
+                let px = bilinear(src, sx, sy);
+                let at = ((y * w + x) * 4) as usize;
+                out.pixels[at..at + 4].copy_from_slice(&px);
+            }
+        }
+    }
+    out
+}
+
+fn bilinear(src: &Image, fx: f64, fy: f64) -> [u8; 4] {
+    let x0 = fx.floor().max(0.0) as u32;
+    let y0 = fy.floor().max(0.0) as u32;
+    let x1 = (x0 + 1).min(src.width - 1);
+    let y1 = (y0 + 1).min(src.height - 1);
+    let tx = (fx - x0 as f64).clamp(0.0, 1.0);
+    let ty = (fy - y0 as f64).clamp(0.0, 1.0);
+    let p00 = src.pixel(x0.min(src.width - 1), y0.min(src.height - 1));
+    let p10 = src.pixel(x1, y0.min(src.height - 1));
+    let p01 = src.pixel(x0.min(src.width - 1), y1);
+    let p11 = src.pixel(x1, y1);
+    let mut out = [0u8; 4];
+    for c in 0..4 {
+        let top = p00[c] as f64 * (1.0 - tx) + p10[c] as f64 * tx;
+        let bot = p01[c] as f64 * (1.0 - tx) + p11[c] as f64 * tx;
+        out[c] = (top * (1.0 - ty) + bot * ty).round().clamp(0.0, 255.0) as u8;
+    }
+    out
+}
+
+fn position(
+    tr: Option<&Json>,
+    width: u32,
+    height: u32,
+    w: u32,
+    h: u32,
+    local: f64,
+) -> (i32, i32) {
+    let centered_x = (width as i32 - w as i32) / 2;
+    let centered_y = (height as i32 - h as i32) / 2;
+    let x = transform_position(tr, "x", local)
+        .map(|v| resolve_position(v, width, w))
+        .unwrap_or(centered_x);
+    let y = transform_position(tr, "y", local)
+        .map(|v| resolve_position(v, height, h))
+        .unwrap_or(centered_y);
+    (x, y)
+}
+
+fn resolve_position(v: PositionValue, canvas: u32, size: u32) -> i32 {
+    match v {
+        PositionValue::Px(px) => px.round() as i32,
+        PositionValue::Frac(f) => ((canvas as f64 - size as f64) * f).round() as i32,
+        PositionValue::Edge(edge, frac) => {
+            let base = match edge {
+                Edge::Start => 0.0,
+                Edge::End => canvas as f64 - size as f64,
+            };
+            // A percentage after an edge shifts from it.
+            (base + frac * canvas as f64).round() as i32
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PositionValue {
+    Px(f64),
+    Frac(f64),
+    Edge(Edge, f64),
+}
+#[derive(Clone, Copy)]
+enum Edge {
+    Start,
+    End,
+}
+
+fn parse_position(s: &str) -> Option<PositionValue> {
+    let t = s.trim();
+    if let Some(p) = t.strip_suffix('%') {
+        let f: f64 = p.parse().ok()?;
+        return Some(PositionValue::Frac(f / 100.0));
+    }
+    if let Ok(px) = t.parse::<f64>() {
+        return Some(PositionValue::Px(px));
+    }
+    let named = match t {
+        "left" | "top" => PositionValue::Edge(Edge::Start, 0.0),
+        "center" => PositionValue::Frac(0.5),
+        "right" | "bottom" => PositionValue::Edge(Edge::End, 0.0),
+        _ => return None,
+    };
+    Some(named)
+}
+
+fn transform_position(tr: Option<&Json>, axis: &str, local: f64) -> Option<PositionValue> {
+    let tr = tr?;
+    if let Some(v) = keyframe_value(tr, axis, local) {
+        return match v {
+            Json::Num(n) => Some(PositionValue::Px(n)),
+            Json::Int(i) => Some(PositionValue::Px(i as f64)),
+            Json::Str(s) => parse_position(&s),
+            _ => None,
+        };
+    }
+    match tr.get(axis) {
+        Some(Json::Num(n)) => Some(PositionValue::Px(*n)),
+        Some(Json::Int(i)) => Some(PositionValue::Px(*i as f64)),
+        Some(Json::Str(s)) => parse_position(s),
+        _ => None,
+    }
+}
+
+fn transform_number(tr: Option<&Json>, key: &str, local: f64) -> Option<f64> {
+    let tr = tr?;
+    if let Some(v) = keyframe_value(tr, key, local) {
+        return match v {
+            Json::Num(n) => Some(n),
+            Json::Int(i) => Some(i as f64),
+            Json::Str(s) => s
+                .trim_end_matches('%')
+                .parse::<f64>()
+                .ok()
+                .map(|n| if s.ends_with('%') { n / 100.0 } else { n }),
+            _ => None,
+        };
+    }
+    match tr.get(key) {
+        Some(Json::Num(n)) => Some(*n),
+        Some(Json::Int(i)) => Some(*i as f64),
+        Some(Json::Str(s)) => s.trim_end_matches('%').parse::<f64>().ok().map(|n| {
+            if s.ends_with('%') {
+                n / 100.0
+            } else {
+                n
+            }
+        }),
+        _ => None,
+    }
+}
+
+/// Linear interpolation over a clip-local keyframe list, clamped at the ends.
+fn keyframe_value(tr: &Json, key: &str, local: f64) -> Option<Json> {
+    let points = tr.get("keyframes")?.get(key)?.as_arr()?;
+    if points.is_empty() {
+        return None;
+    }
+    let mut sorted: Vec<(f64, &Json)> = points
+        .iter()
+        .filter_map(|p| {
+            let t = p.get("t").and_then(|v| v.as_f64())?;
+            let v = p.get("v")?;
+            Some((t, v))
+        })
+        .collect();
+    if sorted.is_empty() {
+        return None;
+    }
+    sorted.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    if local <= sorted[0].0 {
+        return Some(sorted[0].1.clone());
+    }
+    if local >= sorted[sorted.len() - 1].0 {
+        return Some(sorted[sorted.len() - 1].1.clone());
+    }
+    for pair in sorted.windows(2) {
+        let (t0, v0) = pair[0];
+        let (t1, v1) = pair[1];
+        if local >= t0 && local <= t1 && t1 > t0 {
+            let f = (local - t0) / (t1 - t0);
+            match (v0, v1) {
+                (Json::Str(a), Json::Str(b)) => {
+                    let na = a.trim_end_matches('%').parse::<f64>().ok()?;
+                    let nb = b.trim_end_matches('%').parse::<f64>().ok()?;
+                    let pct = a.ends_with('%') || b.ends_with('%');
+                    return Some(Json::Num(na + (nb - na) * f)).map(|n| {
+                        if pct {
+                            Json::Str(format!("{}%", n.as_f64().unwrap_or(0.0)))
+                        } else {
+                            n
+                        }
+                    });
+                }
+                _ => {
+                    let na = v0.as_f64()?;
+                    let nb = v1.as_f64()?;
+                    return Some(Json::Num(na + (nb - na) * f));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn frame_count(from: f64, to: f64, fps: f64) -> u32 {
+    (((to - from) * fps).ceil() as u32).max(1)
+}
+
+fn render_apng(
+    project: &Project,
+    opts: &RenderOptions,
+    width: u32,
+    height: u32,
+    fps: f64,
+    from: f64,
+    to: f64,
+    progress: bool,
+) -> Result<(u64, String)> {
+    let frames = frame_count(from, to, fps);
+    let out = project.resolve(&opts.out);
+    let file = File::create(&out).map_err(|e| LogicError::io(format!("cannot create output: {}", e)))?;
+    let mut writer = ApngAnimation::new(BufWriter::new(file), width, height, fps, frames)?;
+    let mut cache = Cache::new();
+    for i in 0..frames {
+        let t = from + i as f64 / fps;
+        let frame = composite_frame(project, t, width, height, opts.fit, &mut cache)?;
+        writer.add_frame(&frame)?;
+        progress_tick(progress, i as u64 + 1, frames as u64);
+    }
+    let mut buffered = writer.finish()?;
+    buffered
+        .flush()
+        .map_err(|e| LogicError::io(format!("apng flush: {}", e)))?;
+    Ok((frames as u64, "apng".to_string()))
+}
+
+fn render_avi(
+    project: &Project,
+    opts: &RenderOptions,
+    width: u32,
+    height: u32,
+    fps: f64,
+    from: f64,
+    to: f64,
+    progress: bool,
+) -> Result<(u64, String)> {
+    let frames = frame_count(from, to, fps);
+    let out = project.resolve(&opts.out);
+    let file = File::create(&out).map_err(|e| LogicError::io(format!("cannot create output: {}", e)))?;
+    let mut writer = AviWriter::new(BufWriter::new(file), width, height, fps, frames)?;
+    let mut cache = Cache::new();
+    for i in 0..frames {
+        let t = from + i as f64 / fps;
+        let frame = composite_frame(project, t, width, height, opts.fit, &mut cache)?;
+        writer.add_frame(&frame)?;
+        progress_tick(progress, i as u64 + 1, frames as u64);
+    }
+    let mut buffered = writer.finish()?;
+    buffered
+        .flush()
+        .map_err(|e| LogicError::io(format!("avi flush: {}", e)))?;
+    Ok((frames as u64, "avi".to_string()))
+}
+
+fn render_sequence(
+    project: &Project,
+    opts: &RenderOptions,
+    width: u32,
+    height: u32,
+    fps: f64,
+    from: f64,
+    to: f64,
+    progress: bool,
+) -> Result<(u64, String)> {
+    let frames = frame_count(from, to, fps);
+    let pattern = if opts.out.contains("%d") {
+        project.resolve(&opts.out)
+    } else {
+        project.resolve(&opts.out).join("%06d.png")
+    };
+    let dir = pattern.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| project.dir.clone());
+    fs::create_dir_all(&dir).map_err(|e| LogicError::io(format!("cannot create frames dir: {}", e)))?;
+    let mut cache = Cache::new();
+    let mut written = 0u64;
+    for i in 0..frames {
+        let path = frame_path(&pattern, i + 1);
+        if !opts.overwrite && frame_intact(&path) {
+            written += 1;
+            progress_tick(progress, i as u64 + 1, frames as u64);
+            continue;
+        }
+        let t = from + i as f64 / fps;
+        let frame = composite_frame(project, t, width, height, opts.fit, &mut cache)?;
+        let data = png::encode(&frame)?;
+        write_atomic(&path, &data)?;
+        written += 1;
+        progress_tick(progress, i as u64 + 1, frames as u64);
+    }
+    Ok((written, "sequence".to_string()))
+}
+
+fn frame_path(pattern: &Path, n: u32) -> PathBuf {
+    let text = pattern.to_string_lossy();
+    if text.contains("%d") {
+        PathBuf::from(text.replace("%d", &format!("{:06}", n)))
+    } else if text.contains("%06d") {
+        PathBuf::from(text.replace("%06d", &format!("{:06}", n)))
+    } else {
+        pattern.to_path_buf()
+    }
+}
+
+fn frame_intact(path: &Path) -> bool {
+    match fs::metadata(path) {
+        Ok(m) if m.len() > 8 => match fs::read(path) {
+            Ok(head) => head.starts_with(b"\x89PNG\r\n\x1a\n"),
+            Err(_) => false,
+        },
+        _ => false,
+    }
+}
+
+fn progress_tick(enabled: bool, done: u64, total: u64) {
+    if !enabled {
+        return;
+    }
+    let pct = done * 100 / total.max(1);
+    let prev = (done.saturating_sub(1)) * 100 / total.max(1);
+    if pct != prev || done == total {
+        eprintln!("render {}% ({}/{})", pct, done, total);
+    }
+}
+
+fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    let tmp = path.with_extension(format!(
+        "{}.tmp",
+        path.extension().and_then(|e| e.to_str()).unwrap_or("out")
+    ));
+    fs::write(&tmp, data).map_err(|e| LogicError::io(format!("cannot write frame: {}", e)))?;
+    fs::rename(&tmp, path).map_err(|e| LogicError::io(format!("cannot commit frame: {}", e)))
+}
+
+/// Parse `--range a:b` with time syntax on both sides.
+pub fn parse_range(s: &str) -> Result<(f64, f64)> {
+    let (a, b) = s
+        .split_once(':')
+        .ok_or_else(|| LogicError::usage("--range needs start:end"))?;
+    let from = parse_time(a)?;
+    let to = parse_time(b)?;
+    if to <= from {
+        return Err(LogicError::invalid("--range end must be after start"));
+    }
+    Ok((from, to))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::make_clip;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static N: AtomicUsize = AtomicUsize::new(0);
+
+    fn tempdir() -> PathBuf {
+        let n = N.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "le-render-{}-{}-{}",
+            std::process::id(),
+            n,
+            crate::util::short_id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn plan() -> LimitPlan {
+        LimitPlan {
+            cpus: vec![0],
+            workers: 1,
+            threads_per_worker: 1,
+            mem_limit: 256 * 1024 * 1024,
+            mem_per_worker: 256 * 1024 * 1024,
+            nice: 10,
+            gpu: "off".into(),
+            cpu_time_secs: None,
+        }
+    }
+
+    fn still_project(dir: &Path) -> Project {
+        let mut p = Project::create(dir, Some("r"), Some(4.0), Some(4.0), Some(10.0)).unwrap();
+        p.add_clip(make_clip(None, Some("color"), 1.0, "#ff0000").unwrap(), None)
+            .unwrap();
+        p.save().unwrap();
+        p
+    }
+
+    #[test]
+    fn renders_single_frame_png() {
+        let dir = tempdir();
+        let p = still_project(&dir);
+        let mut opts = RenderOptions::from_flags("frame.png");
+        opts.time = 0.5;
+        let report = render(&p, &opts, &plan(), false).unwrap();
+        assert_eq!(report.frames, 1);
+        let img = png::decode(&fs::read(dir.join("frame.png")).unwrap()).unwrap();
+        assert_eq!(img.width, 4);
+        assert_eq!(img.pixel(0, 0), [255, 0, 0, 255]);
+        let jobs = Journal::new(&dir.join(".logic-edit")).list();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].get("status").unwrap().as_str(), Some("done"));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn renders_apng_and_avi() {
+        let dir = tempdir();
+        let p = still_project(&dir);
+        let mut opts = RenderOptions::from_flags("clip.apng");
+        opts.to = 1.0;
+        let r = render(&p, &opts, &plan(), false).unwrap();
+        assert_eq!(r.frames, 10);
+        let data = fs::read(dir.join("clip.apng")).unwrap();
+        assert!(String::from_utf8_lossy(&data).contains("acTL"));
+
+        let opts = RenderOptions::from_flags("clip.avi");
+        let r = render(&p, &opts, &plan(), false).unwrap();
+        assert_eq!(r.format, "avi");
+        assert!(fs::metadata(dir.join("clip.avi")).unwrap().len() > 100);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn sequence_resumes() {
+        let dir = tempdir();
+        let p = still_project(&dir);
+        let opts = RenderOptions::from_flags("frames");
+        let r = render(&p, &opts, &plan(), false).unwrap();
+        assert_eq!(r.frames, 10);
+        let first = dir.join("frames").join("000001.png");
+        assert!(first.exists());
+        let r2 = render(&p, &opts, &plan(), false).unwrap();
+        assert_eq!(r2.frames, 10);
+        assert!(png::decode(&fs::read(&first).unwrap()).is_ok());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn refuses_existing_output_and_mp4() {
+        let dir = tempdir();
+        let p = still_project(&dir);
+        fs::write(dir.join("out.png"), b"x").unwrap();
+        let opts = RenderOptions::from_flags("out.png");
+        assert!(render(&p, &opts, &plan(), false).is_err());
+        let opts = RenderOptions::from_flags("out.mp4");
+        assert!(render(&p, &opts, &plan(), false).is_err());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn transforms_position_and_opacity() {
+        let dir = tempdir();
+        let p = still_project(&dir);
+        let mut clip = make_clip(None, Some("color"), 1.0, "#00ff00").unwrap();
+        let mut tr = Json::obj();
+        tr.set("x", Json::str("left"));
+        tr.set("y", Json::str("top"));
+        tr.set("scale", Json::num(0.5));
+        tr.set("opacity", Json::num(0.5));
+        clip.set("transform", tr);
+        let mut data = p.data.clone();
+        data.set("background", Json::str("#ff0000"));
+        data.set("timeline", Json::Arr(vec![clip]));
+        let p2 = Project {
+            file: p.file.clone(),
+            dir: p.dir.clone(),
+            data,
+        };
+        let mut cache = Cache::new();
+        let frame = composite_frame(&p2, 0.5, 4, 4, Fit::Contain, &mut cache).unwrap();
+        let px = frame.pixel(0, 0);
+        assert!(px[0].abs_diff(128) <= 1, "red blend: {:?}", px);
+        assert!(px[1].abs_diff(128) <= 1, "green blend: {:?}", px);
+        assert_eq!(frame.pixel(3, 3), [255, 0, 0, 255]);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn keyframes_interpolate() {
+        let mut tr = Json::obj();
+        let mut kf = Vec::new();
+        let mut a = Json::obj();
+        a.set("t", Json::Int(0));
+        a.set("v", Json::num(0.0));
+        let mut b = Json::obj();
+        b.set("t", Json::Int(1));
+        b.set("v", Json::num(1.0));
+        kf.push(a);
+        kf.push(b);
+        let mut keys = Json::obj();
+        keys.set("opacity", Json::Arr(kf));
+        tr.set("keyframes", keys);
+        let mut clip = Json::obj();
+        clip.set("transform", tr);
+        assert_eq!(transform_number(clip.get("transform"), "opacity", 0.5), Some(0.5));
+        assert_eq!(transform_number(clip.get("transform"), "opacity", -1.0), Some(0.0));
+    }
+}

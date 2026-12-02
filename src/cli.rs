@@ -106,6 +106,7 @@ impl Flags {
             .map(|(_, v)| v.as_str())
     }
 
+    #[allow(dead_code)]
     fn required(&self, key: &str) -> Result<&str> {
         self.value(key)
             .ok_or_else(|| LogicError::usage(format!("missing --{}", key)))
@@ -544,47 +545,56 @@ fn marker_cmd(f: &Flags, rest: &[String]) -> Result<Option<Json>> {
 }
 
 fn render_cmd(f: &Flags, rest: &[String]) -> Result<Option<Json>> {
+    f.rejects_unknown(&["out", "time", "range", "fit", "progress"])?;
     let p = project_from_flags(f)?;
     let out = f
         .value("out")
         .map(|s| s.to_string())
         .or_else(|| rest.first().cloned())
-        .unwrap_or_else(|| "out.mp4".to_string());
+        .unwrap_or_else(|| "out.apng".to_string());
     let opts = limit_options(f)?;
     let info = limits::SystemInfo::detect();
     let plan = limits::plan(&info, &opts)?;
 
-    let mut plan_json = Json::obj();
-    plan_json.set("project", Json::str(p.file.to_string_lossy().to_string()));
-    plan_json.set("output", Json::str(out.clone()));
-    plan_json.set("width", Json::num(p.width()));
-    plan_json.set("height", Json::num(p.height()));
-    plan_json.set("fps", Json::num(p.fps()));
-    plan_json.set("duration", Json::num(p.duration()));
-    plan_json.set(
-        "frames",
-        Json::Int((p.duration() * p.fps()).round() as i64),
-    );
-    plan_json.set("limits", plan.to_json());
-    plan_json.set("clips", Json::Arr(p.with_starts()));
+    let mut render_opts = crate::render::RenderOptions::from_flags(&out);
+    if let Some(v) = f.value("time") {
+        render_opts.time = parse_time(v)?;
+    }
+    if let Some(v) = f.value("range") {
+        let (from, to) = crate::render::parse_range(v)?;
+        render_opts.from = from;
+        render_opts.to = to;
+    }
+    if let Some(v) = f.value("fit") {
+        render_opts.fit = crate::media::Fit::parse(v)?;
+    }
+    render_opts.overwrite = f.has("force");
 
     if f.has("dry-run") || f.has("plan") {
+        let mut plan_json = Json::obj();
+        plan_json.set("project", Json::str(p.file.to_string_lossy().to_string()));
+        plan_json.set("output", Json::str(out.clone()));
+        plan_json.set("width", Json::num(p.width()));
+        plan_json.set("height", Json::num(p.height()));
+        plan_json.set("fps", Json::num(p.fps()));
+        plan_json.set("duration", Json::num(p.duration()));
+        plan_json.set(
+            "frames",
+            Json::Int((p.duration() * p.fps()).round() as i64),
+        );
+        plan_json.set("fit", Json::str(format!("{:?}", render_opts.fit).to_ascii_lowercase()));
+        plan_json.set("limits", plan.to_json());
+        plan_json.set("clips", Json::Arr(p.with_starts()));
         return Ok(Some(plan_json));
     }
 
-    // The media engine lands in stage 2; refuse loudly rather than write junk.
-    let mut err = LogicError::new(
-        "E_ENGINE",
-        "native media engine not built yet: this build only plans renders (use --dry-run)",
-    );
-    err.message = format!(
-        "{} (planned {} frames at {}x{}; see `logic-edit render --dry-run`)",
-        err.message,
-        (p.duration() * p.fps()).round() as i64,
-        p.width() as i64,
-        p.height() as i64
-    );
-    Err(err)
+    // The limiter applies to this process; every value is reported.
+    let applied = limits::apply(&plan);
+    let report = crate::render::render(&p, &render_opts, &plan, f.has("progress"))?;
+    let mut out_json = report.to_json();
+    out_json.set("limits", plan.to_json());
+    out_json.set("applied", applied);
+    Ok(Some(out_json))
 }
 
 fn jobs_cmd(f: &Flags, rest: &[String]) -> Result<Option<Json>> {
@@ -657,6 +667,7 @@ fn jobs_cmd(f: &Flags, rest: &[String]) -> Result<Option<Json>> {
 }
 
 /// One-line status used by main for non-JSON callers.
+#[allow(dead_code)]
 pub fn describe(job: &Json) -> String {
     let s = journal::job_summary(job);
     let id = s.get("id").and_then(|v| v.as_str()).unwrap_or("");

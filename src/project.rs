@@ -153,6 +153,7 @@ impl Project {
         }
     }
 
+    #[allow(dead_code)]
     pub fn relativize(&self, p: &str) -> String {
         let abs = if Path::new(p).is_absolute() {
             PathBuf::from(p)
@@ -531,6 +532,7 @@ fn file_name(p: &Path) -> String {
         .unwrap_or_default()
 }
 
+#[allow(dead_code)]
 fn normalize(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in p.components() {
@@ -707,8 +709,8 @@ mod tests {
         data.set("width", Json::Int(0));
         assert!(validate(&data).is_err());
         let dir = tempdir();
-        let p = Project::create(&dir, None, None, None, None).unwrap();
         assert!(make_clip(Some(""), Some("image"), 1.0, "").is_err());
+        assert!(make_clip(Some("a.png"), Some("image"), 0.0, "").is_err());
         assert!(make_clip(Some("a.png"), Some("image"), 0.0, "").is_err());
         fs::remove_dir_all(&dir).ok();
     }
