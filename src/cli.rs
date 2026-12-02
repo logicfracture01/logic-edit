@@ -160,7 +160,7 @@ const GLOBAL_FLAGS: &[&str] = &[
 ];
 
 fn bool_flags() -> &'static [&'static str] {
-    &["json", "dry-run", "all", "force", "help"]
+    &["json", "dry-run", "all", "force", "help", "version"]
 }
 
 fn project_from_flags(f: &Flags) -> Result<Project> {
@@ -205,6 +205,10 @@ fn limit_options(f: &Flags) -> Result<LimitOptions> {
 
 pub fn run(args: &[String]) -> Result<Option<Json>> {
     let f = Flags::parse(args)?;
+    if f.positionals.is_empty() && f.has("version") {
+        println!("logic-edit {}", VERSION);
+        return Ok(None);
+    }
     let cmd = f.positionals.first().cloned().unwrap_or_else(|| "help".into());
     let rest: Vec<String> = f.positionals.iter().skip(1).cloned().collect();
 
@@ -740,15 +744,40 @@ fn jobs_cmd(f: &Flags, rest: &[String]) -> Result<Option<Json>> {
             let id = rest
                 .get(1)
                 .ok_or_else(|| LogicError::usage("jobs resume needs an id"))?;
+            j.recover();
             let job = j.load(id)?;
-            if matches!(
-                job.get("status").and_then(|v| v.as_str()),
-                Some("done")
-            ) {
+            if matches!(job.get("status").and_then(|v| v.as_str()), Some("done")) {
                 return Err(LogicError::conflict("job is already done"));
             }
-            let started = j.start(id)?;
-            Ok(Some(journal::job_summary(&started)))
+            if job.get("kind").and_then(|v| v.as_str()) != Some("render") {
+                return Err(LogicError::invalid("only render jobs can be resumed"));
+            }
+            let p = project_from_flags(f)?;
+            let plan = job
+                .get("plan")
+                .ok_or_else(|| LogicError::invalid("job has no plan"))?;
+            let out = plan
+                .get("output")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| LogicError::invalid("job plan has no output"))?;
+            let mut ro = crate::render::RenderOptions::from_flags(out);
+            ro.from = plan.get("from").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            ro.to = plan.get("to").and_then(|v| v.as_f64()).unwrap_or(f64::NAN);
+            ro.fit = plan
+                .get("fit")
+                .and_then(|v| v.as_str())
+                .and_then(|s| crate::media::Fit::parse(s).ok())
+                .unwrap_or(crate::media::Fit::Contain);
+            // Resume always rebuilds the target from the surviving frame cache.
+            ro.overwrite = true;
+            let opts = limit_options(f)?;
+            let info = limits::SystemInfo::detect();
+            let lp = limits::plan(&info, &opts)?;
+            let report = crate::render::render(&p, &ro, &lp, f.has("progress"))?;
+            let mut out_json = report.to_json();
+            out_json.set("resumedFrom", Json::str(id.clone()));
+            out_json.set("limits", lp.to_json());
+            Ok(Some(out_json))
         }
         "delete" => {
             let id = rest

@@ -120,6 +120,16 @@ impl RenderReport {
     }
 }
 
+fn absolute(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    }
+}
+
 fn file_size(path: &str) -> i64 {
     fs::metadata(path).map(|m| m.len() as i64).unwrap_or(0)
 }
@@ -142,7 +152,7 @@ pub fn render(project: &Project, opts: &RenderOptions, limits: &LimitPlan, progr
         return Err(LogicError::invalid("render range is empty"));
     }
 
-    let out_path = project.resolve(&opts.out);
+    let out_path = absolute(&project.resolve(&opts.out));
     if !matches!(format, Format::Sequence) && out_path.exists() && !opts.overwrite {
         return Err(LogicError::conflict(format!(
             "output exists: {} (pass --force to overwrite)",
@@ -159,9 +169,15 @@ pub fn render(project: &Project, opts: &RenderOptions, limits: &LimitPlan, progr
     plan.set("fps", Json::num(fps));
     plan.set("from", Json::num(from));
     plan.set("to", Json::num(to));
+    plan.set("fit", Json::str(format!("{:?}", opts.fit).to_ascii_lowercase()));
     plan.set("limits", limits.to_json());
-    let step_name = if format == Format::Wav { "mix" } else { "composite" };
-    let job = journal.create("render", plan, &[step_name, "finish"])?;
+    let steps: Vec<&str> = match format {
+        Format::Wav => vec!["mix", "finish"],
+        Format::Png | Format::Bmp | Format::Ppm => vec!["composite", "finish"],
+        Format::Apng | Format::Avi => vec!["frames", "encode", "finish"],
+        Format::Sequence => vec!["frames", "finish"],
+    };
+    let job = journal.create("render", plan, &steps)?;
     let job_id = job.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
     journal.start(&job_id)?;
     journal.mark_step(&job_id, 0, Status::Running, None, None)?;
@@ -181,7 +197,10 @@ pub fn render(project: &Project, opts: &RenderOptions, limits: &LimitPlan, progr
     match result {
         Ok((frames, format_name)) => {
             journal.mark_step(&job_id, 0, Status::Done, Some(&out_path.to_string_lossy()), None)?;
-            journal.mark_step(&job_id, 1, Status::Done, None, None)?;
+            if steps.len() > 2 {
+                journal.mark_step(&job_id, 1, Status::Done, None, None)?;
+            }
+            journal.mark_step(&job_id, steps.len() - 1, Status::Done, None, None)?;
             let mut summary = Json::obj();
             summary.set("frames", Json::Int(frames as i64));
             summary.set("seconds", Json::num(seconds));
@@ -593,6 +612,57 @@ fn keyframe_value(tr: &Json, key: &str, local: f64) -> Option<Json> {
     None
 }
 
+/// Render frames to PNG cache first; intact files from a killed run are reused.
+fn prepare_frames(
+    project: &Project,
+    opts: &RenderOptions,
+    width: u32,
+    height: u32,
+    fps: f64,
+    from: f64,
+    frames: u32,
+    progress: bool,
+) -> Result<Vec<PathBuf>> {
+    let key = format!(
+        "{}-{}x{}-{}",
+        Path::new(&opts.out)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("out")
+            .replace(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_', "_"),
+        width,
+        height,
+        (fps * 1000.0).round() as i64
+    );
+    let dir = project.dir.join(crate::project::STATE_DIR).join("frames").join(key);
+    fs::create_dir_all(&dir).map_err(|e| LogicError::io(format!("cache dir: {}", e)))?;
+    let mut cache = Cache::new();
+    let mut paths = Vec::with_capacity(frames as usize);
+    for i in 0..frames {
+        let path = dir.join(format!("{:06}.png", i + 1));
+        if !opts.overwrite && frame_intact(&path) {
+            paths.push(path);
+            progress_tick(progress, i as u64 + 1, frames as u64);
+            continue;
+        }
+        let t = from + i as f64 / fps;
+        let frame = composite_frame(project, t, width, height, opts.fit, &mut cache)?;
+        let data = png::encode(&frame)?;
+        write_atomic(&path, &data)?;
+        paths.push(path);
+        progress_tick(progress, i as u64 + 1, frames as u64);
+    }
+    Ok(paths)
+}
+
+fn clear_cache(paths: &[PathBuf]) {
+    if let Some(first) = paths.first() {
+        if let Some(dir) = first.parent() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
 fn render_wav(project: &Project, opts: &RenderOptions) -> Result<(u64, String)> {
     let audio = crate::audio::mix(project, crate::audio::DEFAULT_RATE, 2)?;
     let data = crate::media::wav::encode(&audio);
@@ -617,19 +687,18 @@ fn render_apng(
 ) -> Result<(u64, String)> {
     let frames = frame_count(from, to, fps);
     let out = project.resolve(&opts.out);
+    let paths = prepare_frames(project, opts, width, height, fps, from, frames, progress)?;
     let file = File::create(&out).map_err(|e| LogicError::io(format!("cannot create output: {}", e)))?;
     let mut writer = ApngAnimation::new(BufWriter::new(file), width, height, fps, frames)?;
-    let mut cache = Cache::new();
-    for i in 0..frames {
-        let t = from + i as f64 / fps;
-        let frame = composite_frame(project, t, width, height, opts.fit, &mut cache)?;
-        writer.add_frame(&frame)?;
-        progress_tick(progress, i as u64 + 1, frames as u64);
+    for p in &paths {
+        let img = png::decode(&fs::read(p).map_err(|e| LogicError::io(format!("cache read: {}", e)))?)?;
+        writer.add_frame(&img)?;
     }
     let mut buffered = writer.finish()?;
     buffered
         .flush()
         .map_err(|e| LogicError::io(format!("apng flush: {}", e)))?;
+    clear_cache(&paths);
     Ok((frames as u64, "apng".to_string()))
 }
 
@@ -645,21 +714,20 @@ fn render_avi(
 ) -> Result<(u64, String)> {
     let frames = frame_count(from, to, fps);
     let out = project.resolve(&opts.out);
+    let paths = prepare_frames(project, opts, width, height, fps, from, frames, progress)?;
     let file = File::create(&out).map_err(|e| LogicError::io(format!("cannot create output: {}", e)))?;
     let audio = avi_audio(project, from, to, fps, frames)?;
     let mut writer =
         AviWriter::new_with_audio(BufWriter::new(file), width, height, fps, frames, audio)?;
-    let mut cache = Cache::new();
-    for i in 0..frames {
-        let t = from + i as f64 / fps;
-        let frame = composite_frame(project, t, width, height, opts.fit, &mut cache)?;
-        writer.add_frame(&frame)?;
-        progress_tick(progress, i as u64 + 1, frames as u64);
+    for p in &paths {
+        let img = png::decode(&fs::read(p).map_err(|e| LogicError::io(format!("cache read: {}", e)))?)?;
+        writer.add_frame(&img)?;
     }
     let mut buffered = writer.finish()?;
     buffered
         .flush()
         .map_err(|e| LogicError::io(format!("avi flush: {}", e)))?;
+    clear_cache(&paths);
     Ok((frames as u64, "avi".to_string()))
 }
 
