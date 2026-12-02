@@ -1,0 +1,16 @@
+[package]
+name = "logic-edit"
+version = "0.1.0"
+edition = "2021"
+description = "Self-reliant non-linear editor: no ffmpeg, no external binaries"
+license = "MIT"
+
+[[bin]]
+name = "logic-edit"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+panic = "abort"
+codegen-units = 1

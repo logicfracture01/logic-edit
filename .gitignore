@@ -1,0 +1,7 @@
+target/
+*.avi
+*.wav
+*.png
+.logic-edit/
+install.log
+.workstate.md
