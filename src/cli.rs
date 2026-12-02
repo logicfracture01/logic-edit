@@ -28,10 +28,12 @@ PROJECT
   split <id> --at <t>     split a clip by offset from its start
   marker add <t> [--name] | marker list
   undo | redo | history
+  audio add <file>|list|rm <n>|volume <n> --volume <v>|pan <n> --pan <p>
   checkpoint <name> | checkpoints | restore <name>
 
 RENDER
-  render [--out <file>] [--dry-run] [--range <a:b>]
+  render [--out <file>] [--dry-run] [--range <a:b>] [--fit contain|cover|stretch]
+                      formats: .png .bmp .ppm .apng .avi .wav or a frames dir
   jobs list|show|resume|delete|prune|recover
 
 SYSTEM
@@ -444,6 +446,7 @@ pub fn run(args: &[String]) -> Result<Option<Json>> {
             Ok(Some(out))
         }
         "marker" => marker_cmd(&f, &rest),
+        "audio" => audio_cmd(&f, &rest),
         "doctor" => {
             let opts = limit_options(&f)?;
             Ok(Some(limits::doctor(&opts)?))
@@ -516,6 +519,111 @@ fn project_metrics(p: &Project) -> Json {
     j
 }
 
+fn audio_cmd(f: &Flags, rest: &[String]) -> Result<Option<Json>> {
+    let sub = rest.first().map(|s| s.as_str()).unwrap_or("list");
+    let mut p = project_from_flags(f)?;
+    match sub {
+        "list" => {
+            let list = p
+                .data
+                .get("audioOverlays")
+                .cloned()
+                .unwrap_or(Json::Arr(Vec::new()));
+            let mut out = Json::obj();
+            out.set("tracks", list.clone());
+            out.set(
+                "count",
+                Json::Int(list.as_arr().map(|a| a.len()).unwrap_or(0) as i64),
+            );
+            Ok(Some(out))
+        }
+        "add" => {
+            f.rejects_unknown(&["start", "in", "duration", "volume", "pan", "track", "mute", "label"])?;
+            let src = rest
+                .get(1)
+                .ok_or_else(|| LogicError::usage("audio add needs a file"))?;
+            let start = f.value("start").map(parse_time).transpose()?.unwrap_or(0.0);
+            let in_point = f.value("in").map(parse_time).transpose()?.unwrap_or(0.0);
+            let duration = f.value("duration").map(parse_time).transpose()?;
+            let volume = f.num("volume")?.unwrap_or(1.0);
+            let pan = f.num("pan")?.unwrap_or(0.0);
+            let track = f.value("track").and_then(|v| v.parse().ok()).unwrap_or(2);
+            p.snapshot()?;
+            let mut ov = crate::audio::add_overlay(
+                &mut p, src, start, in_point, duration, volume, pan, track,
+            )?;
+            if f.has("mute") {
+                ov.set("mute", Json::Bool(true));
+                if let Some(list) = p.data.get_mut("audioOverlays").and_then(|v| v.as_arr_mut()) {
+                    if let Some(last) = list
+                        .iter_mut()
+                        .find(|x| x.get("src").and_then(|v| v.as_str()) == ov.get("src").and_then(|v| v.as_str()))
+                    {
+                        last.set("mute", Json::Bool(true));
+                    }
+                }
+            }
+            p.save()?;
+            Ok(Some(ov))
+        }
+        "rm" => {
+            let n = rest
+                .get(1)
+                .and_then(|v| v.parse::<usize>().ok())
+                .ok_or_else(|| LogicError::usage("audio rm needs a track number (1-based)"))?;
+            p.snapshot()?;
+            let removed = remove_overlay(&mut p, n)?;
+            p.save()?;
+            Ok(Some(removed))
+        }
+        "volume" | "pan" => {
+            let n = rest
+                .get(1)
+                .and_then(|v| v.parse::<usize>().ok())
+                .ok_or_else(|| LogicError::usage(format!("audio {} needs a track number", sub)))?;
+            let key = sub;
+            let value = f
+                .num(key)?
+                .ok_or_else(|| LogicError::usage(format!("audio {} needs --{}", sub, key)))?;
+            if key == "pan" && !(-1.0..=1.0).contains(&value) {
+                return Err(LogicError::invalid("pan must be -1..1"));
+            }
+            if key == "volume" && value < 0.0 {
+                return Err(LogicError::invalid("volume must be >= 0"));
+            }
+            p.snapshot()?;
+            let list = p
+                .data
+                .get_mut("audioOverlays")
+                .and_then(|v| v.as_arr_mut())
+                .ok_or_else(|| LogicError::not_found("no audio tracks"))?;
+            let ov = list
+                .get_mut(n.saturating_sub(1))
+                .ok_or_else(|| LogicError::not_found(format!("no audio track #{}", n)))?;
+            ov.set(key, Json::num(value));
+            let out = ov.clone();
+            p.save()?;
+            Ok(Some(out))
+        }
+        other => Err(LogicError::usage(format!(
+            "unknown audio subcommand \"{}\" (add|list|rm|volume|pan)",
+            other
+        ))),
+    }
+}
+
+fn remove_overlay(p: &mut Project, n: usize) -> Result<Json> {
+    let list = p
+        .data
+        .get_mut("audioOverlays")
+        .and_then(|v| v.as_arr_mut())
+        .ok_or_else(|| LogicError::not_found("no audio tracks"))?;
+    if n == 0 || n > list.len() {
+        return Err(LogicError::not_found(format!("no audio track #{}", n)));
+    }
+    Ok(list.remove(n - 1))
+}
+
 fn marker_cmd(f: &Flags, rest: &[String]) -> Result<Option<Json>> {
     let sub = rest.first().map(|s| s.as_str()).unwrap_or("list");
     let mut p = project_from_flags(f)?;
@@ -545,7 +653,7 @@ fn marker_cmd(f: &Flags, rest: &[String]) -> Result<Option<Json>> {
 }
 
 fn render_cmd(f: &Flags, rest: &[String]) -> Result<Option<Json>> {
-    f.rejects_unknown(&["out", "time", "range", "fit", "progress"])?;
+    f.rejects_unknown(&["out", "time", "range", "fit", "progress", "force", "plan"])?;
     let p = project_from_flags(f)?;
     let out = f
         .value("out")

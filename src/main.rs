@@ -1,5 +1,6 @@
 //! logic-edit: self-reliant non-linear editor. No ffmpeg, no ffprobe.
 
+mod audio;
 mod cli;
 mod journal;
 mod json;

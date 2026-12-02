@@ -6,6 +6,7 @@ pub mod avi;
 pub mod bmp;
 pub mod png;
 pub mod pnm;
+pub mod wav;
 
 pub use png::Image;
 

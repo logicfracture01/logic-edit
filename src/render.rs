@@ -53,6 +53,7 @@ enum Format {
     Ppm,
     Apng,
     Avi,
+    Wav,
     Sequence,
 }
 
@@ -71,11 +72,21 @@ fn format_for(out: &str) -> Result<Format> {
         "ppm" | "pgm" => Format::Ppm,
         "apng" => Format::Apng,
         "avi" => Format::Avi,
+        "wav" => Format::Wav,
         "mp4" | "mov" | "mkv" | "webm" => {
             return Err(LogicError::new(
                 "E_FORMAT",
                 format!(
                     "{} needs an H.264/VP9 encoder, which this build does not have yet; use .apng or .avi (see AGENT.md)",
+                    ext
+                ),
+            ))
+        }
+        "mp3" | "aac" | "m4a" | "flac" | "ogg" | "opus" => {
+            return Err(LogicError::new(
+                "E_FORMAT",
+                format!(
+                    "{} audio encoding is not in this build yet; use .wav (16-bit PCM)",
                     ext
                 ),
             ))
@@ -149,7 +160,8 @@ pub fn render(project: &Project, opts: &RenderOptions, limits: &LimitPlan, progr
     plan.set("from", Json::num(from));
     plan.set("to", Json::num(to));
     plan.set("limits", limits.to_json());
-    let job = journal.create("render", plan, &["composite", "finish"])?;
+    let step_name = if format == Format::Wav { "mix" } else { "composite" };
+    let job = journal.create("render", plan, &[step_name, "finish"])?;
     let job_id = job.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
     journal.start(&job_id)?;
     journal.mark_step(&job_id, 0, Status::Running, None, None)?;
@@ -161,6 +173,7 @@ pub fn render(project: &Project, opts: &RenderOptions, limits: &LimitPlan, progr
         }
         Format::Apng => render_apng(project, opts, width, height, fps, from, to, progress),
         Format::Avi => render_avi(project, opts, width, height, fps, from, to, progress),
+        Format::Wav => render_wav(project, opts),
         Format::Sequence => render_sequence(project, opts, width, height, fps, from, to, progress),
     };
 
@@ -580,6 +593,14 @@ fn keyframe_value(tr: &Json, key: &str, local: f64) -> Option<Json> {
     None
 }
 
+fn render_wav(project: &Project, opts: &RenderOptions) -> Result<(u64, String)> {
+    let audio = crate::audio::mix(project, crate::audio::DEFAULT_RATE, 2)?;
+    let data = crate::media::wav::encode(&audio);
+    let out = project.resolve(&opts.out);
+    write_atomic(&out, &data)?;
+    Ok((audio.frames() as u64, "wav".to_string()))
+}
+
 fn frame_count(from: f64, to: f64, fps: f64) -> u32 {
     (((to - from) * fps).ceil() as u32).max(1)
 }
@@ -758,6 +779,7 @@ mod tests {
             threads_per_worker: 1,
             mem_limit: 256 * 1024 * 1024,
             mem_per_worker: 256 * 1024 * 1024,
+            mem_enforced: false,
             nice: 10,
             gpu: "off".into(),
             cpu_time_secs: None,

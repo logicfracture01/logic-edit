@@ -163,7 +163,14 @@ impl Project {
                 .join(p)
         };
         let abs = normalize(&abs);
-        let dir = normalize(&self.dir);
+        let base = if self.dir.is_absolute() {
+            self.dir.clone()
+        } else {
+            std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join(&self.dir)
+        };
+        let dir = normalize(&base);
         match abs.strip_prefix(&dir) {
             Ok(rel) if !rel.as_os_str().is_empty() => rel.to_string_lossy().to_string(),
             _ => abs.to_string_lossy().to_string(),

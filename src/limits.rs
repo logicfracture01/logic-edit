@@ -111,6 +111,8 @@ pub struct LimitPlan {
     pub threads_per_worker: usize,
     pub mem_limit: u64,
     pub mem_per_worker: u64,
+    /// True only when the user asked for a hard address-space cap.
+    pub mem_enforced: bool,
     pub nice: i32,
     pub gpu: String,
     pub cpu_time_secs: Option<u64>,
@@ -126,6 +128,7 @@ impl LimitPlan {
         j.set("workers", Json::Int(self.workers as i64));
         j.set("threadsPerWorker", Json::Int(self.threads_per_worker as i64));
         j.set("memLimit", Json::Int(self.mem_limit as i64));
+        j.set("memEnforced", Json::Bool(self.mem_enforced));
         j.set("memPerWorker", Json::Int(self.mem_per_worker as i64));
         j.set("nice", Json::Int(self.nice as i64));
         j.set("gpu", Json::str(self.gpu.clone()));
@@ -210,6 +213,7 @@ pub fn plan(info: &SystemInfo, opts: &LimitOptions) -> Result<LimitPlan> {
         threads_per_worker,
         mem_limit,
         mem_per_worker: mem_limit / workers.max(1) as u64,
+        mem_enforced: opts.mem > 0,
         nice,
         gpu,
         cpu_time_secs: opts.cpu_time_secs,
@@ -306,13 +310,22 @@ pub fn apply(p: &LimitPlan) -> Json {
         report.set("nice", r);
     }
 
-    if let Err(e) = set_mem_limit(p.mem_limit) {
-        all_ok = false;
-        report.set("memory", failure(&e));
+    if p.mem_enforced {
+        if let Err(e) = set_mem_limit(p.mem_limit) {
+            all_ok = false;
+            report.set("memory", failure(&e));
+        } else {
+            let mut r = Json::obj();
+            r.set("ok", Json::Bool(true));
+            r.set("enforced", Json::Bool(true));
+            r.set("bytes", Json::Int(p.mem_limit as i64));
+            report.set("memory", r);
+        }
     } else {
         let mut r = Json::obj();
         r.set("ok", Json::Bool(true));
-        r.set("bytes", Json::Int(p.mem_limit as i64));
+        r.set("enforced", Json::Bool(false));
+        r.set("advisoryBytes", Json::Int(p.mem_limit as i64));
         report.set("memory", r);
     }
 
@@ -587,6 +600,7 @@ mod tests {
             threads_per_worker: 1,
             mem_limit: 256 * 1024 * 1024,
             mem_per_worker: 256 * 1024 * 1024,
+            mem_enforced: false,
             nice: 10,
             gpu: "off".into(),
             cpu_time_secs: None,
