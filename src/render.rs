@@ -646,7 +646,9 @@ fn render_avi(
     let frames = frame_count(from, to, fps);
     let out = project.resolve(&opts.out);
     let file = File::create(&out).map_err(|e| LogicError::io(format!("cannot create output: {}", e)))?;
-    let mut writer = AviWriter::new(BufWriter::new(file), width, height, fps, frames)?;
+    let audio = avi_audio(project, from, to, fps, frames)?;
+    let mut writer =
+        AviWriter::new_with_audio(BufWriter::new(file), width, height, fps, frames, audio)?;
     let mut cache = Cache::new();
     for i in 0..frames {
         let t = from + i as f64 / fps;
@@ -659,6 +661,40 @@ fn render_avi(
         .flush()
         .map_err(|e| LogicError::io(format!("avi flush: {}", e)))?;
     Ok((frames as u64, "avi".to_string()))
+}
+
+/// Mix overlays and trim/pad them to exactly the video duration.
+fn avi_audio(
+    project: &Project,
+    from: f64,
+    to: f64,
+    fps: f64,
+    video_frames: u32,
+) -> Result<Option<crate::media::wav::Audio>> {
+    if crate::audio::overlays(project).is_empty() {
+        return Ok(None);
+    }
+    let rate = crate::audio::DEFAULT_RATE;
+    let mixed = crate::audio::mix(project, rate, 2)?;
+    let want_frames = ((video_frames as f64 / fps) * rate as f64).round() as usize;
+    let start = (from * rate as f64).round() as usize;
+    let mut samples = Vec::with_capacity(want_frames * 2);
+    for i in 0..want_frames {
+        let src = start + i;
+        for c in 0..2 {
+            samples.push(if src < mixed.frames() {
+                mixed.sample(src, c)
+            } else {
+                0.0
+            });
+        }
+    }
+    let _ = to;
+    Ok(Some(crate::media::wav::Audio {
+        sample_rate: rate,
+        channels: 2,
+        samples,
+    }))
 }
 
 fn render_sequence(
@@ -826,6 +862,27 @@ mod tests {
         let r = render(&p, &opts, &plan(), false).unwrap();
         assert_eq!(r.format, "avi");
         assert!(fs::metadata(dir.join("clip.avi")).unwrap().len() > 100);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn avi_carries_audio_when_overlays_exist() {
+        let dir = tempdir();
+        let mut p = still_project(&dir);
+        let tone = crate::media::wav::Audio {
+            sample_rate: 48000,
+            channels: 2,
+            samples: vec![0.1; 48000 * 2],
+        };
+        fs::write(dir.join("tone.wav"), crate::media::wav::encode(&tone)).unwrap();
+        crate::audio::add_overlay(&mut p, "tone.wav", 0.0, 0.0, None, 1.0, 0.0, 2).unwrap();
+        let opts = RenderOptions::from_flags("with-audio.avi");
+        let r = render(&p, &opts, &plan(), false).unwrap();
+        assert_eq!(r.frames, 10);
+        let data = fs::read(dir.join("with-audio.avi")).unwrap();
+        let text = String::from_utf8_lossy(&data);
+        assert!(text.contains("auds"));
+        assert!(text.contains("01wb"));
         fs::remove_dir_all(&dir).ok();
     }
 
