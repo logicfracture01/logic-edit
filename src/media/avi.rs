@@ -45,11 +45,16 @@ impl<W: Write> AviWriter<W> {
         if !(fps > 0.0) || frames == 0 {
             return Err(LogicError::invalid("AVI needs positive fps and frames"));
         }
-        let frame_size = width
-            .checked_mul(height)
-            .and_then(|v| v.checked_mul(3))
+        // BI_RGB rows are padded to a 4-byte boundary. Widths whose byte
+        // count is not a multiple of four still need the padding bytes.
+        let row_bytes = width
+            .checked_mul(3)
             .ok_or_else(|| LogicError::invalid("frame too large"))?;
-        let padded = frame_size + (frame_size & 1);
+        let stride = row_bytes + ((4 - row_bytes % 4) % 4);
+        let frame_size = stride
+            .checked_mul(height)
+            .ok_or_else(|| LogicError::invalid("frame too large"))?;
+        let padded = frame_size;
 
         let audio = match audio {
             Some(a) if a.frames() > 0 => {
@@ -224,14 +229,17 @@ impl<W: Write> AviWriter<W> {
         self.offsets.push(offset);
         write_all(&mut self.out, b"00db")?;
         write_u32(&mut self.out, self.frame_size)?;
+        let row_bytes = self.width as usize * 3;
+        let stride = self.frame_size as usize / self.height as usize;
+        let pad = stride.saturating_sub(row_bytes);
         for y in (0..self.height).rev() {
             for x in 0..self.width {
                 let px = img.pixel(x, y);
                 write_all(&mut self.out, &[px[2], px[1], px[0]])?;
             }
-        }
-        if self.frame_size & 1 != 0 {
-            write_all(&mut self.out, &[0])?;
+            for _ in 0..pad {
+                write_all(&mut self.out, &[0])?;
+            }
         }
         self.written += 1;
         Ok(())

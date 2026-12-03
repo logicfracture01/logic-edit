@@ -3,9 +3,12 @@
 
 pub mod apng;
 pub mod avi;
+pub mod avi_reader;
 pub mod bmp;
+pub mod gif;
 pub mod png;
 pub mod pnm;
+pub mod video;
 pub mod wav;
 
 pub use png::Image;

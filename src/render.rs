@@ -53,6 +53,7 @@ enum Format {
     Ppm,
     Apng,
     Avi,
+    Gif,
     Wav,
     Sequence,
 }
@@ -72,6 +73,7 @@ fn format_for(out: &str) -> Result<Format> {
         "ppm" | "pgm" => Format::Ppm,
         "apng" => Format::Apng,
         "avi" => Format::Avi,
+        "gif" => Format::Gif,
         "wav" => Format::Wav,
         "mp4" | "mov" | "mkv" | "webm" => {
             return Err(LogicError::new(
@@ -174,7 +176,7 @@ pub fn render(project: &Project, opts: &RenderOptions, limits: &LimitPlan, progr
     let steps: Vec<&str> = match format {
         Format::Wav => vec!["mix", "finish"],
         Format::Png | Format::Bmp | Format::Ppm => vec!["composite", "finish"],
-        Format::Apng | Format::Avi => vec!["frames", "encode", "finish"],
+        Format::Apng | Format::Avi | Format::Gif => vec!["frames", "encode", "finish"],
         Format::Sequence => vec!["frames", "finish"],
     };
     let job = journal.create("render", plan, &steps)?;
@@ -189,6 +191,7 @@ pub fn render(project: &Project, opts: &RenderOptions, limits: &LimitPlan, progr
         }
         Format::Apng => render_apng(project, opts, width, height, fps, from, to, progress),
         Format::Avi => render_avi(project, opts, width, height, fps, from, to, progress),
+        Format::Gif => render_gif(project, opts, width, height, fps, from, to, progress),
         Format::Wav => render_wav(project, opts),
         Format::Sequence => render_sequence(project, opts, width, height, fps, from, to, progress),
     };
@@ -251,12 +254,14 @@ fn render_single(
 
 struct Cache {
     images: HashMap<String, Image>,
+    videos: HashMap<String, media::video::Video>,
 }
 
 impl Cache {
     fn new() -> Cache {
         Cache {
             images: HashMap::new(),
+            videos: HashMap::new(),
         }
     }
     fn image(&mut self, path: &str) -> Result<Image> {
@@ -266,6 +271,29 @@ impl Cache {
         let img = media::load(path)?;
         self.images.insert(path.to_string(), img.clone());
         Ok(img)
+    }
+    fn video_info(&mut self, path: &str) -> Result<media::video::VideoInfo> {
+        if !self.videos.contains_key(path) {
+            let v = media::video::Video::open(Path::new(path))?;
+            self.videos.insert(path.to_string(), v);
+        }
+        Ok(self
+            .videos
+            .get(path)
+            .map(|v| v.info())
+            .unwrap_or(media::video::VideoInfo {
+                width: 0,
+                height: 0,
+                fps: 1.0,
+                frames: 0,
+                format: "?",
+            }))
+    }
+    fn video_frame(&mut self, path: &str, index: usize) -> Result<Image> {
+        self.videos
+            .get(path)
+            .ok_or_else(|| LogicError::new("E_MEDIA", "video was not opened"))?
+            .frame(index)
     }
 }
 
@@ -358,13 +386,25 @@ fn render_clip(
         }
         "video" => {
             let src = clip.get("src").and_then(|v| v.as_str()).unwrap_or("");
-            return Err(LogicError::new(
-                "E_MEDIA",
-                format!(
-                    "video decode is the next engine slice; {} is not decoded yet (still clips render today)",
-                    src
-                ),
-            ));
+            if src.is_empty() {
+                return Err(LogicError::invalid("video clip has no src"));
+            }
+            let path = project.resolve(src);
+            let key = path.to_string_lossy().to_string();
+            let info = cache.video_info(&key)?;
+            let in_point = clip.get("in").and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0);
+            let speed = clip.get("speed").and_then(|v| v.as_f64()).unwrap_or(1.0).max(0.0001);
+            let at = in_point + local * speed;
+            let index = (at * info.fps).floor().max(0.0) as usize;
+            let image = cache.video_frame(&key, index)?;
+            let (w, h) = media::fitted_size(image.width, image.height, width, height, fit);
+            let w = ((w as f64 * scale).round() as u32).max(1);
+            let h = ((h as f64 * scale).round() as u32).max(1);
+            let (x, y) = position(tr, width, height, w, h, local);
+            let mut scaled = Image::new(w, h);
+            media::blit(&mut scaled, &image, 0, 0, w, h, 1.0);
+            apply_opacity(&mut scaled, opacity);
+            blit_layer(&mut layer, &scaled, x, y, rotate, width, height);
         }
         other => {
             return Err(LogicError::invalid(format!(
@@ -731,6 +771,31 @@ fn render_avi(
     Ok((frames as u64, "avi".to_string()))
 }
 
+fn render_gif(
+    project: &Project,
+    opts: &RenderOptions,
+    width: u32,
+    height: u32,
+    fps: f64,
+    from: f64,
+    to: f64,
+    progress: bool,
+) -> Result<(u64, String)> {
+    let frames = frame_count(from, to, fps);
+    let out = project.resolve(&opts.out);
+    let paths = prepare_frames(project, opts, width, height, fps, from, frames, progress)?;
+    let mut images = Vec::with_capacity(paths.len());
+    for p in &paths {
+        images.push(png::decode(
+            &fs::read(p).map_err(|e| LogicError::io(format!("cache read: {}", e)))?,
+        )?);
+    }
+    let data = media::gif::encode(&images, fps, true)?;
+    write_atomic(&out, &data)?;
+    clear_cache(&paths);
+    Ok((frames as u64, "gif".to_string()))
+}
+
 /// Mix overlays and trim/pad them to exactly the video duration.
 fn avi_audio(
     project: &Project,
@@ -966,6 +1031,48 @@ mod tests {
         let r2 = render(&p, &opts, &plan(), false).unwrap();
         assert_eq!(r2.frames, 10);
         assert!(png::decode(&fs::read(&first).unwrap()).is_ok());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn renders_gif_and_decodes_video_clips() {
+        let dir = tempdir();
+        let mut p = still_project(&dir);
+        // Render a 2-frame AVI from coloured clips, then use it as a video clip.
+        let opts = RenderOptions::from_flags("src.avi");
+        let r = render(&p, &opts, &plan(), false).unwrap();
+        assert_eq!(r.format, "avi");
+
+        let mut gif_opts = RenderOptions::from_flags("anim.gif");
+        gif_opts.to = 0.4;
+        let g = render(&p, &gif_opts, &plan(), false).unwrap();
+        assert_eq!(g.format, "gif");
+        let data = fs::read(dir.join("anim.gif")).unwrap();
+        assert_eq!(&data[..6], b"GIF89a");
+
+        // Import both as moving-picture clips and render one frame.
+        let mut vp = Project::create(&dir.join("v"), Some("v"), Some(4.0), Some(4.0), Some(10.0))
+            .unwrap();
+        fs::create_dir_all(dir.join("v")).unwrap();
+        fs::copy(dir.join("src.avi"), dir.join("v/src.avi")).unwrap();
+        fs::copy(dir.join("anim.gif"), dir.join("v/anim.gif")).unwrap();
+        vp.add_clip(
+            make_clip(Some("src.avi"), Some("video"), 0.4, "").unwrap(),
+            None,
+        )
+        .unwrap();
+        vp.add_clip(
+            make_clip(Some("anim.gif"), Some("video"), 0.4, "").unwrap(),
+            None,
+        )
+        .unwrap();
+        vp.save().unwrap();
+        let mut opts = RenderOptions::from_flags("frame.png");
+        opts.time = 0.1;
+        let r = render(&vp, &opts, &plan(), false).unwrap();
+        assert_eq!(r.frames, 1);
+        let img = png::decode(&fs::read(dir.join("v/frame.png")).unwrap()).unwrap();
+        assert_eq!(img.pixel(0, 0), [255, 0, 0, 255]);
         fs::remove_dir_all(&dir).ok();
     }
 

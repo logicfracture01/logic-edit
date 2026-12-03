@@ -33,7 +33,7 @@ PROJECT
 
 RENDER
   render [--out <file>] [--dry-run] [--range <a:b>] [--fit contain|cover|stretch]
-                      formats: .png .bmp .ppm .apng .avi .wav or a frames dir
+                      formats: .png .bmp .ppm .apng .gif .avi .wav or a frames dir
   jobs list|show|resume|delete|prune|recover
 
 SYSTEM
