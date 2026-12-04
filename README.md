@@ -62,6 +62,7 @@ logic-edit render --out cover.jpg     # still JPEG
 logic-edit render --out out.apng      # animated PNG
 logic-edit render --out out.gif       # GIF
 logic-edit render --out out.avi       # uncompressed RGB AVI + PCM audio
+logic-edit render --out out-mjpeg.avi --codec mjpeg  # MJPEG AVI, smaller
 logic-edit render --out frames        # PNG sequence, resumable
 logic-edit render --out mix.wav       # audio-only master
 ```
@@ -127,12 +128,14 @@ logic-edit render --out <target> [--range a:b] [--time t] [--fit contain|cover|s
 | `*.png`, `*.jpg`, `*.bmp`, `*.ppm` | One frame at `--time` (default 0). |
 | `*.apng` | Animated PNG, full range. |
 | `*.gif` | Animated GIF, full range (256-colour palette per frame). |
-| `*.avi` | Uncompressed 24-bit RGB AVI; PCM audio if overlays exist. |
+| `*.avi` | AVI + PCM audio if overlays exist; RGB24 by default, MJPEG with `--codec mjpeg`. |
 | `*.wav` | Mixed audio master only. |
 | `frames/` or `frames/%06d.png` | PNG sequence; intact frames are reused. |
 
 - `--range a:b` measures timeline seconds from the start of the render.
 - `--fit` only affects clips without their own transform scale.
+- `--codec rgb|mjpeg` selects the `.avi` video encoding (`rgb` is the default;
+  `mjpeg` is much smaller and decodes as baseline JPEG).
 - `--force` overwrites an existing target.
 - `--dry-run` prints the plan (frames, duration, limits, clips) and writes
   nothing.

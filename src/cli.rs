@@ -33,7 +33,8 @@ PROJECT
 
 RENDER
   render [--out <file>] [--dry-run] [--range <a:b>] [--fit contain|cover|stretch]
-                      formats: .png .bmp .ppm .apng .gif .avi .wav or a frames dir
+                      [--codec rgb|mjpeg]
+                      formats: .png .jpg .bmp .ppm .apng .gif .avi .wav or a frames dir
   jobs list|show|resume|delete|prune|recover
 
 SYSTEM
@@ -657,7 +658,7 @@ fn marker_cmd(f: &Flags, rest: &[String]) -> Result<Option<Json>> {
 }
 
 fn render_cmd(f: &Flags, rest: &[String]) -> Result<Option<Json>> {
-    f.rejects_unknown(&["out", "time", "range", "fit", "progress", "force", "plan"])?;
+    f.rejects_unknown(&["out", "time", "range", "fit", "progress", "force", "plan", "codec"])?;
     let p = project_from_flags(f)?;
     let out = f
         .value("out")
@@ -680,6 +681,18 @@ fn render_cmd(f: &Flags, rest: &[String]) -> Result<Option<Json>> {
     if let Some(v) = f.value("fit") {
         render_opts.fit = crate::media::Fit::parse(v)?;
     }
+    if let Some(v) = f.value("codec") {
+        render_opts.mjpeg = match v.to_ascii_lowercase().as_str() {
+            "rgb" | "raw" => false,
+            "mjpeg" | "mjpg" => true,
+            other => {
+                return Err(LogicError::usage(format!(
+                    "unknown codec \"{}\" (rgb|mjpeg)",
+                    other
+                )))
+            }
+        };
+    }
     render_opts.overwrite = f.has("force");
 
     if f.has("dry-run") || f.has("plan") {
@@ -695,6 +708,7 @@ fn render_cmd(f: &Flags, rest: &[String]) -> Result<Option<Json>> {
             Json::Int((p.duration() * p.fps()).round() as i64),
         );
         plan_json.set("fit", Json::str(format!("{:?}", render_opts.fit).to_ascii_lowercase()));
+        plan_json.set("codec", Json::str(if render_opts.mjpeg { "mjpeg" } else { "rgb" }));
         plan_json.set("limits", plan.to_json());
         plan_json.set("clips", Json::Arr(p.with_starts()));
         return Ok(Some(plan_json));
@@ -768,6 +782,7 @@ fn jobs_cmd(f: &Flags, rest: &[String]) -> Result<Option<Json>> {
                 .and_then(|v| v.as_str())
                 .and_then(|s| crate::media::Fit::parse(s).ok())
                 .unwrap_or(crate::media::Fit::Contain);
+            ro.mjpeg = plan.get("codec").and_then(|v| v.as_str()) == Some("mjpeg");
             // Resume always rebuilds the target from the surviving frame cache.
             ro.overwrite = true;
             let opts = limit_options(f)?;

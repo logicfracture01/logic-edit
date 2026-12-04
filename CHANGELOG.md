@@ -4,6 +4,8 @@
 
 - Native baseline JPEG encoder (4:4:4, quality 90) and `.jpg`/`.jpeg` still
   output. No external codec is used.
+- `render --codec mjpeg` writes MJPEG AVI (quality 85) with PCM audio. Sizes are
+  patched on finish and interrupted renders resume from the frame cache.
 
 ## 0.0.1 — 2026-12-04
 

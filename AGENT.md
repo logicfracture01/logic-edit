@@ -144,7 +144,7 @@ logic-edit render --out <target> [--range a:b] [--time t]
 | `.png`, `.jpg`, `.bmp`, `.ppm` | one composited frame at `--time` | one |
 | `.apng` | animated PNG | cached PNG frames → APNG |
 | `.gif` | animated GIF | cached PNG frames → GIF |
-| `.avi` | RGB24 video + PCM16 audio | cached PNG frames → AVI |
+| `.avi` | RGB24 or MJPEG video + PCM16 audio (`--codec rgb|mjpeg`) | cached PNG frames → AVI |
 | `.wav` | 48 kHz stereo PCM16 mix | audio overlays only |
 | dir / `%06d.png` | PNG sequence | direct, resumable |
 
@@ -379,7 +379,7 @@ logic-edit jobs resume "$ID"
 | WAV audio | full | `E_MEDIA` names the unsupported encoding |
 | APNG/GIF/AVI/WAV/sequence | full | — |
 | RGB/MJPEG AVI and GIF video clips | full decode | `E_MEDIA` names the codec |
-| MJPEG AVI encode | not yet | use `.avi` (RGB) or `.gif` |
+| MJPEG AVI encode | full (`--codec mjpeg`) | baseline 4:4:4 JPEG, quality 85 |
 | Animations with H.264/VP9 | not yet | `E_FORMAT`; use `.apng`/`.gif`/`.avi` |
 | Video decode (mp4/mov/mkv/webm) | not yet | `E_MEDIA`; transcode externally first |
 | Transitions/text | not yet | static clips only |

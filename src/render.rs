@@ -15,6 +15,7 @@ use crate::journal::{Journal, Status};
 use crate::limits::LimitPlan;
 use crate::media::apng::ApngAnimation;
 use crate::media::avi::AviWriter;
+use crate::media::avi_mjpeg::MjpegAviWriter;
 use crate::media::{self, png, Fit, Image};
 use crate::project::{clip_duration, Project};
 use crate::util::{parse_time, round, LogicError, Result};
@@ -31,6 +32,8 @@ pub struct RenderOptions {
     pub to: f64,
     pub fit: Fit,
     pub overwrite: bool,
+    /// Encode `.avi` video as MJPEG instead of uncompressed RGB.
+    pub mjpeg: bool,
 }
 
 impl RenderOptions {
@@ -42,6 +45,7 @@ impl RenderOptions {
             to: f64::NAN,
             fit: Fit::Contain,
             overwrite: false,
+            mjpeg: false,
         }
     }
 }
@@ -156,6 +160,11 @@ pub fn render(project: &Project, opts: &RenderOptions, limits: &LimitPlan, progr
         return Err(LogicError::invalid("render range is empty"));
     }
 
+    if opts.mjpeg && format != Format::Avi {
+        return Err(LogicError::usage(
+            "--codec mjpeg is only supported with a .avi output",
+        ));
+    }
     let out_path = absolute(&project.resolve(&opts.out));
     if !matches!(format, Format::Sequence) && out_path.exists() && !opts.overwrite {
         return Err(LogicError::conflict(format!(
@@ -174,6 +183,7 @@ pub fn render(project: &Project, opts: &RenderOptions, limits: &LimitPlan, progr
     plan.set("from", Json::num(from));
     plan.set("to", Json::num(to));
     plan.set("fit", Json::str(format!("{:?}", opts.fit).to_ascii_lowercase()));
+    plan.set("codec", Json::str(if opts.mjpeg { "mjpeg" } else { "rgb" }));
     plan.set("limits", limits.to_json());
     let steps: Vec<&str> = match format {
         Format::Wav => vec!["mix", "finish"],
@@ -761,6 +771,28 @@ fn render_avi(
     let paths = prepare_frames(project, opts, width, height, fps, from, frames, progress)?;
     let file = File::create(&out).map_err(|e| LogicError::io(format!("cannot create output: {}", e)))?;
     let audio = avi_audio(project, from, to, fps, frames)?;
+    if opts.mjpeg {
+        let mut writer = MjpegAviWriter::new_with_audio(
+            BufWriter::new(file),
+            width,
+            height,
+            fps,
+            frames,
+            audio,
+        )?;
+        for p in &paths {
+            let img =
+                png::decode(&fs::read(p).map_err(|e| LogicError::io(format!("cache read: {}", e)))?)?;
+            let jpeg = media::jpeg_encode::encode(&img, 85)?;
+            writer.add_frame(&jpeg)?;
+        }
+        let mut buffered = writer.finish()?;
+        buffered
+            .flush()
+            .map_err(|e| LogicError::io(format!("avi flush: {}", e)))?;
+        clear_cache(&paths);
+        return Ok((frames as u64, "avi".to_string()));
+    }
     let mut writer =
         AviWriter::new_with_audio(BufWriter::new(file), width, height, fps, frames, audio)?;
     for p in &paths {
@@ -999,6 +1031,27 @@ mod tests {
         let r = render(&p, &opts, &plan(), false).unwrap();
         assert_eq!(r.format, "avi");
         assert!(fs::metadata(dir.join("clip.avi")).unwrap().len() > 100);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn renders_mjpeg_avi() {
+        let dir = tempdir();
+        let p = still_project(&dir);
+        let mut opts = RenderOptions::from_flags("clip-mjpeg.avi");
+        opts.mjpeg = true;
+        opts.to = 0.3;
+        let r = render(&p, &opts, &plan(), false).unwrap();
+        assert_eq!(r.frames, 3);
+        let data = fs::read(dir.join("clip-mjpeg.avi")).unwrap();
+        assert!(String::from_utf8_lossy(&data).contains("MJPG"));
+        let reader = crate::media::avi_reader::AviReader::parse(data).unwrap();
+        let px = reader.frame(1).unwrap().pixel(2, 2);
+        assert!(px[0] > 240 && px[1] < 15 && px[2] < 15, "got {px:?}");
+
+        let mut bad = RenderOptions::from_flags("clip.png");
+        bad.mjpeg = true;
+        assert!(render(&p, &bad, &plan(), true).is_err());
         fs::remove_dir_all(&dir).ok();
     }
 

@@ -3,6 +3,7 @@
 
 pub mod apng;
 pub mod avi;
+pub mod avi_mjpeg;
 pub mod avi_reader;
 pub mod bmp;
 pub mod gif;

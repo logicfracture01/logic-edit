@@ -88,7 +88,7 @@ guessing or a corrupt output file is a bug.
 | APNG | yes | yes | full-frame RGBA |
 | GIF | yes | yes | 256-colour palette per frame |
 | AVI RGB + PCM | yes | yes | self-contained container |
-| AVI MJPEG | no | ffmpeg | planned |
+| AVI MJPEG | yes | ffmpeg | `--codec mjpeg`, baseline 4:4:4 |
 | MP4 / MOV (H.264/HEVC) | no | ffmpeg | `E_FORMAT` |
 | WebM (VP9) | no | ffmpeg | `E_FORMAT` |
 | ProRes / DNxHD / MXF | no | ffmpeg | `E_FORMAT` |
