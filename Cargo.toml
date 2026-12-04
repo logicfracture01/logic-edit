@@ -1,6 +1,6 @@
 [package]
 name = "logic-edit"
-version = "0.1.0"
+version = "0.0.1"
 edition = "2021"
 description = "Self-reliant non-linear editor: no ffmpeg, no external binaries"
 license = "MIT"

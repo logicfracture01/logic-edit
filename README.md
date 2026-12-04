@@ -21,8 +21,8 @@ this repository.
 ## Build
 
 ```sh
-git clone https://github.com/logicfracture01/logic-edit-rs
-cd logic-edit-rs
+git clone https://github.com/logicfracture01/logic-edit
+cd logic-edit
 cargo build --release          # no network, no crates
 ./target/release/logic-edit --version
 ```

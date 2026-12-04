@@ -1,7 +1,7 @@
 # AGENT.md — logic-edit (Rust)
 
 Machine-first operating guide. Read this before driving the tool. Everything
-here is the current contract of version **0.1.0** (native engine, no ffmpeg, no
+here is the current contract of version **0.0.1** (native engine, no ffmpeg, no
 external binaries, no crates).
 
 If you only need the short version:
@@ -44,7 +44,7 @@ cargo test                     # 75+ unit tests
 `--json version` returns:
 
 ```json
-{"name":"logic-edit","version":"0.1.0","engine":"rust-native","ffmpeg":false}
+{"name":"logic-edit","version":"0.0.1","engine":"rust-native","ffmpeg":false}
 ```
 
 No `build.rs`, no network, no C compiler needed.
@@ -420,5 +420,5 @@ Expected: exit 0, JSON reports with `frames > 0`, `jobs[].status == "done"`.
 
 ## 11. Version
 
-`0.1.0` — first native engine slice. The JS Logic Edit (`logic-edit` repo) is
-still the reference implementation for features not yet ported.
+`0.0.1` — first public native release. The JS Logic Edit (`logic-edit-js` repo)
+is still the reference implementation for features not yet ported.
