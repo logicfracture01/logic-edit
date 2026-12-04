@@ -6,6 +6,7 @@ pub mod avi;
 pub mod avi_reader;
 pub mod bmp;
 pub mod gif;
+pub mod jpeg;
 pub mod png;
 pub mod pnm;
 pub mod video;
@@ -28,10 +29,13 @@ pub fn load(path: &str) -> Result<Image> {
     if data.len() >= 2 && data[0] == b'P' && matches!(data[1], b'2' | b'3' | b'5' | b'6') {
         return pnm::decode(&data);
     }
+    if data.len() >= 2 && data[0] == 0xFF && data[1] == 0xD8 {
+        return jpeg::decode(&data);
+    }
     Err(LogicError::new(
         "E_MEDIA",
         format!(
-            "unsupported image format for {} (PNG, BMP, PPM/PGM supported)",
+            "unsupported image format for {} (PNG, BMP, PPM/PGM, JPEG supported)",
             path
         ),
     ))
@@ -48,6 +52,9 @@ pub fn sniff_image(data: &[u8]) -> Option<&'static str> {
     }
     if data.len() >= 2 && data[0] == b'P' && matches!(data[1], b'2' | b'3' | b'5' | b'6') {
         return Some("pnm");
+    }
+    if data.len() >= 2 && data[0] == 0xFF && data[1] == 0xD8 {
+        return Some("jpeg");
     }
     None
 }

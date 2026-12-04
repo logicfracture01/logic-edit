@@ -149,12 +149,16 @@ impl AviReader {
         }
         let top_down = (height as i32) < 0;
         let height = height & 0x7FFF_FFFF;
-        if compression != [0, 0, 0, 0] && &compression != b"DIB " {
+        if compression != [0, 0, 0, 0]
+            && &compression != b"DIB "
+            && &compression != b"MJPG"
+            && &compression != b"mjpg"
+        {
             let name = String::from_utf8_lossy(&compression).to_string();
             return Err(LogicError::new(
                 "E_MEDIA",
                 format!(
-                    "AVI video is compressed ({}{}{}{}); this build decodes uncompressed RGB only",
+                    "AVI video is compressed ({}{}{}{}); this build decodes uncompressed RGB and MJPEG only",
                     &name[..1.min(name.len())],
                     &name[1.min(name.len())..2.min(name.len())],
                     &name[2.min(name.len())..3.min(name.len())],
@@ -196,7 +200,14 @@ impl AviReader {
             .offsets
             .get(index)
             .ok_or_else(|| LogicError::not_found(format!("AVI has no frame {}", index)))?;
-        let _ = self.compression;
+        if &self.compression == b"MJPG" || &self.compression == b"mjpg" {
+            let chunk = checked(&self.data, start, len)?;
+            let mut img = crate::media::jpeg::decode(chunk)?;
+            if img.width != self.width || img.height != self.height {
+                img = super::scale_to(&img, self.width, self.height, super::Fit::Stretch);
+            }
+            return Ok(img);
+        }
         let bytes = self.bit_count as usize / 8;
         let stride = (self.width as usize * self.bit_count as usize + 31) / 32 * 4;
         let need = stride * self.height as usize;

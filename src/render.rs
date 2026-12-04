@@ -1037,7 +1037,7 @@ mod tests {
     #[test]
     fn renders_gif_and_decodes_video_clips() {
         let dir = tempdir();
-        let mut p = still_project(&dir);
+        let p = still_project(&dir);
         // Render a 2-frame AVI from coloured clips, then use it as a video clip.
         let opts = RenderOptions::from_flags("src.avi");
         let r = render(&p, &opts, &plan(), false).unwrap();

@@ -99,6 +99,107 @@ mod tests {
         dir.join(name)
     }
 
+    fn riff_chunk(id: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(id);
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(body);
+        if body.len() % 2 == 1 {
+            out.push(0);
+        }
+        out
+    }
+
+    fn list(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut inner = Vec::new();
+        inner.extend_from_slice(kind);
+        inner.extend_from_slice(body);
+        riff_chunk(b"LIST", &inner)
+    }
+
+    /// Wrap raw JPEG bytes as a one-frame MJPG AVI (the layout cameras write).
+    fn mjpeg_avi(jpeg: &[u8], w: u32, h: u32, fps: u32) -> Vec<u8> {
+        let mut avih = vec![0u8; 56];
+        avih[0..4].copy_from_slice(&(1_000_000 / fps).to_le_bytes());
+        avih[16..20].copy_from_slice(&1u32.to_le_bytes());
+        avih[32..36].copy_from_slice(&w.to_le_bytes());
+        avih[36..40].copy_from_slice(&h.to_le_bytes());
+
+        let mut strh = vec![0u8; 56];
+        strh[0..4].copy_from_slice(b"vids");
+        strh[4..8].copy_from_slice(b"MJPG");
+        strh[20..24].copy_from_slice(&1u32.to_le_bytes());
+        strh[24..28].copy_from_slice(&fps.to_le_bytes());
+        strh[32..36].copy_from_slice(&1u32.to_le_bytes());
+
+        let mut strf = vec![0u8; 40];
+        strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+        strf[4..8].copy_from_slice(&(w as i32).to_le_bytes());
+        strf[8..12].copy_from_slice(&(h as i32).to_le_bytes());
+        strf[12..14].copy_from_slice(&1u16.to_le_bytes());
+        strf[14..16].copy_from_slice(&24u16.to_le_bytes());
+        strf[16..20].copy_from_slice(b"MJPG");
+
+        let mut hdrl = Vec::new();
+        hdrl.extend_from_slice(&riff_chunk(b"avih", &avih));
+        hdrl.extend_from_slice(&list(
+            b"strl",
+            &[riff_chunk(b"strh", &strh), riff_chunk(b"strf", &strf)].concat(),
+        ));
+
+        let mut movi = Vec::new();
+        movi.extend_from_slice(&riff_chunk(b"00dc", jpeg));
+
+        let mut body = Vec::new();
+        body.extend_from_slice(b"AVI ");
+        body.extend_from_slice(&list(b"hdrl", &hdrl));
+        body.extend_from_slice(&list(b"movi", &movi));
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    fn b64(s: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut val = 0u32;
+        let mut bits = 0u32;
+        for ch in s.bytes() {
+            let d = match ch {
+                b'A'..=b'Z' => ch - b'A',
+                b'a'..=b'z' => ch - b'a' + 26,
+                b'0'..=b'9' => ch - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => continue,
+            } as u32;
+            val = (val << 6) | d;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push((val >> bits) as u8);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn decodes_mjpeg_avi() {
+        // One 16x16 solid-red baseline JPEG, wrapped as a single-frame MJPG AVI.
+        let jpeg = b64("/9j/4AAQSkZJRgABAgAAAQABAAD//gAQTGF2YzYzLjI0LjEwMAD/2wBDAAgGBgcGBwgICAgICAkJCQoKCgkJCQkKCgoKCgoMDAwKCgoKCgoKDAwMDA0ODQ0NDA0ODg8PDxISEREVFRUZGR//xABNAAEBAAAAAAAAAAAAAAAAAAAABgEBAQEAAAAAAAAAAAAAAAAAAAYHEAEAAAAAAAAAAAAAAAAAAAAAEQEAAAAAAAAAAAAAAAAAAAAA/8AAEQgAEAAQAwESAAISAAMSAP/aAAwDAQACEQMRAD8AixJjfwAB/9k=");
+        let avi = mjpeg_avi(&jpeg, 16, 16, 10);
+        let path = temp("m.avi");
+        std::fs::write(&path, &avi).unwrap();
+        let v = Video::open(&path).unwrap();
+        assert_eq!(v.info().format, "avi");
+        assert_eq!((v.info().width, v.info().height), (16, 16));
+        let px = v.frame(0).unwrap().pixel(8, 8);
+        assert!(px[0] > 250 && px[1] < 5 && px[2] < 5, "got {:?}", px);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
     #[test]
     fn opens_avi_and_gif() {
         let mut w = AviWriter::new(Vec::new(), 2, 2, 6.0, 2).unwrap();
