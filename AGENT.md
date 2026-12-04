@@ -28,7 +28,7 @@ logic-edit render --out out.apng
 6. Long renders: run with `--progress` and keep the job id. If the process is
    killed, run `jobs list` then `jobs resume <id>`.
 7. Do not invent output formats. `.mp4`/`.mov`/`.mkv`/`.webm` are rejected with
-   `E_FORMAT`; use `.apng`, `.avi`, a PNG sequence or `.wav`.
+   `E_FORMAT`; use `.apng`, `.gif`, `.avi`, a PNG sequence or `.wav`.
 8. Compute limits are applied to the render process. `--mem` is the only hard
    memory cap; without it the value is advisory.
 
@@ -36,7 +36,7 @@ logic-edit render --out out.apng
 
 ```sh
 cargo build --release          # offline, no dependencies
-cargo test                     # 60+ unit tests
+cargo test                     # 75+ unit tests
 ./target/release/logic-edit --version
 ./target/release/logic-edit --json version
 ```
@@ -95,7 +95,9 @@ logic-edit check
 |---|---|
 | `add --type color --color '#ff0000' --duration 3` | colour clip |
 | `add --src a.png --type image --duration 4` | still clip |
-| `add --src clip.mp4 --type video --duration 5` | accepted; render fails `E_MEDIA` until decode lands |
+| `add --src clip.avi --type video --duration 5` | moving clip (RGB/MJPEG AVI or GIF) |
+| `add --src anim.gif --type video --duration 2` | animated GIF as moving clip |
+| `add --src clip.mp4 --type video --duration 5` | accepted; render fails `E_MEDIA` (codec not implemented) |
 | `add ... --index 1 --label intro --in 2 --speed 0.5 --volume 0.8` | full form |
 | `remove <id>` | also drops transitions referencing it |
 | `move <id> --to 0` | reorder |
@@ -141,6 +143,7 @@ logic-edit render --out <target> [--range a:b] [--time t]
 |---|---|---|
 | `.png`, `.bmp`, `.ppm` | one composited frame at `--time` | one |
 | `.apng` | animated PNG | cached PNG frames → APNG |
+| `.gif` | animated GIF | cached PNG frames → GIF |
 | `.avi` | RGB24 video + PCM16 audio | cached PNG frames → AVI |
 | `.wav` | 48 kHz stereo PCM16 mix | audio overlays only |
 | dir / `%06d.png` | PNG sequence | direct, resumable |
@@ -230,7 +233,7 @@ What survives a kill:
 | Output | Resume behaviour |
 |---|---|
 | PNG sequence | intact `NNNNNN.png` files are skipped |
-| APNG / AVI | cached PNG frames under `.logic-edit/frames/<key>/` are reused; the container is rewritten |
+| APNG / GIF / AVI | cached PNG frames under `.logic-edit/frames/<key>/` are reused; the container is rewritten |
 | single PNG/BMP/PPM | atomic temp+rename; either old file or complete new file |
 | WAV | atomic temp+rename; must remix |
 
@@ -371,17 +374,20 @@ logic-edit jobs resume "$ID"
 | Need | Status | If unavailable |
 |---|---|---|
 | Colour/image clips | full | — |
-| PNG/BMP/PNM stills | full | convert externally? no — use PNG |
+| PNG/BMP/PNM/JPEG stills | full | JPEG is decode-only; render to PNG |
+| GIF stills/animations | full decode + encode | `E_MEDIA` names the failure |
 | WAV audio | full | `E_MEDIA` names the unsupported encoding |
-| APNG/AVI/WAV/sequence | full | — |
-| Animations with H.264 | not yet | `E_FORMAT`; use `.apng`/`.avi` |
-| Video decode (mp4/mov/webm) | not yet | `E_MEDIA`; extract stills elsewhere |
-| GIF/MJPEG | not yet | `E_FORMAT` |
+| APNG/GIF/AVI/WAV/sequence | full | — |
+| RGB/MJPEG AVI and GIF video clips | full decode | `E_MEDIA` names the codec |
+| MJPEG AVI encode | not yet | use `.avi` (RGB) or `.gif` |
+| Animations with H.264/VP9 | not yet | `E_FORMAT`; use `.apng`/`.gif`/`.avi` |
+| Video decode (mp4/mov/mkv/webm) | not yet | `E_MEDIA`; transcode externally first |
 | Transitions/text | not yet | static clips only |
 
 Error codes: `E_USAGE` (2), `E_INVALID`, `E_NOT_FOUND`, `E_CONFLICT`, `E_IO`,
 `E_MEDIA`, `E_FORMAT` (all 1). Always print the envelope verbatim; do not
-reinterpret the exit code as success.
+reinterpret the exit code as success. The full feature-by-feature status against
+Premiere Pro, DaVinci Resolve and the JS editor is in `PARITY.md`.
 
 ## 9. Invariants for agents
 

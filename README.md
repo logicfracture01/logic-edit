@@ -2,20 +2,21 @@
 
 A self-reliant non-linear video editor for the command line. **No ffmpeg, no
 ffprobe, no external media binaries, no Rust crate dependencies.** The whole
-media path — JSON, PNG, BMP, PNM, WAV, APNG, AVI — is implemented in this
-repository.
+media path — JSON, PNG, BMP, PNM, WAV, APNG, AVI, GIF, JPEG — is implemented in
+this repository.
 
-- Rust 2021, `std` only (60 unit tests at the time of writing)
+- Rust 2021, `std` only (75 unit tests at the time of writing)
 - `project.json` schema compatible with the JavaScript Logic Edit
 - Crash-safe job journal: interrupted renders are detected and can resume
 - Built-in compute limiter: CPU affinity, niceness, worker count, optional
   address-space cap, CPU-time cap
 - Agent-first docs in [`AGENT.md`](AGENT.md)
 
-> Status: the native engine currently handles **stills, colour, audio beds and
-> uncompressed video**. H.264/HEVC decode and encode are not in this build yet;
-> `.mp4`/`.mov` outputs fail with `E_FORMAT` instead of writing a broken file.
-> See [Media support](#media-support) and [Roadmap](#roadmap).
+> Status: the native engine handles **stills, colour, audio beds, GIF, JPEG and
+> moving video from uncompressed or MJPEG AVI and GIF**. H.264/HEVC/VP9 decode
+> and encode are not in this build yet; `.mp4`/`.mov` outputs fail with
+> `E_FORMAT` instead of writing a broken file. See [Media support](#media-support)
+> and [Roadmap](#roadmap).
 
 ## Build
 
@@ -58,6 +59,7 @@ logic-edit audio add music.wav --start 2.5 --volume 0.8 --pan 0
 
 logic-edit info
 logic-edit render --out out.apng      # animated PNG
+logic-edit render --out out.gif       # GIF
 logic-edit render --out out.avi       # uncompressed RGB AVI + PCM audio
 logic-edit render --out frames        # PNG sequence, resumable
 logic-edit render --out mix.wav       # audio-only master
@@ -123,6 +125,7 @@ logic-edit render --out <target> [--range a:b] [--time t] [--fit contain|cover|s
 |---|---|
 | `*.png`, `*.bmp`, `*.ppm` | One frame at `--time` (default 0). |
 | `*.apng` | Animated PNG, full range. |
+| `*.gif` | Animated GIF, full range (256-colour palette per frame). |
 | `*.avi` | Uncompressed 24-bit RGB AVI; PCM audio if overlays exist. |
 | `*.wav` | Mixed audio master only. |
 | `frames/` or `frames/%06d.png` | PNG sequence; intact frames are reused. |
@@ -180,7 +183,10 @@ logic-edit render --out out.avi --cpu 50 --threads 2 --nice 15 --affinity 0-3
 
 The plan reports workers, threads per worker, memory budget per worker, CPU
 list, niceness and GPU intent. Environment fallbacks: `LOGIC_EDIT_CPU`,
-`LOGIC_EDIT_THREADS`, `LOGIC_EDIT_MEM`, `LOGIC_EDIT_NICE`.
+`LOGIC_EDIT_THREADS`, `LOGIC_EDIT_MEM`, `LOGIC_EDIT_NICE`. Rendering is
+deterministic and currently sequential; the worker plan is applied to the
+process (affinity/nice/rlimits) and is the sizing contract for future parallel
+encoding.
 
 Why the memory cap is opt-in: `RLIMIT_AS` limits virtual address space, which
 on Android is already large before the first frame. A default cap caused
@@ -227,8 +233,9 @@ low-RAM machines; the engine also sizes its own buffers from the plan.
 ```
 
 - Clip types: `video`, `image`, `color`.
-- `type: video` is accepted by the editor but cannot be composited yet
-  (`E_MEDIA`); still and colour clips render fully.
+- `type: video` decodes uncompressed RGB AVI, MJPEG AVI and GIF today. Other
+  codecs (H.264/HEVC/VP9 in MP4/MOV/MKV/WebM) fail with `E_MEDIA`.
+- Still clips accept PNG, BMP, PNM and JPEG (baseline and progressive).
 - Sources are stored relative to the project directory when possible.
 - Transforms: `x`/`y` accept pixels (`"120"`), percentages (`"50%"`) or names
   (`left`, `center`, `right`, `top`, `bottom`). `scale` accepts a number or
@@ -258,12 +265,17 @@ source of truth.
 | PNG | 8/16-bit gray, RGB, palette, gray+alpha, RGBA, all filters, non-interlaced | RGBA8 |
 | BMP | 24/32-bit BI_RGB, 8-bit palette | 24-bit |
 | PNM | P2/P3/P5/P6, 8/16-bit | P6 |
+| JPEG | baseline + progressive, gray/YCbCr/RGB, 4:4:4/4:2:2/4:2:0/4:1:1, restarts | — |
+| GIF | 87a/89a, LZW, interlace, transparency, animation | 89a, 256-colour palette |
 | WAV | PCM 8/16/24/32, float32/64, extensible | PCM16 |
 | APNG | — | full-frame RGBA |
-| AVI | — | RGB24 + PCM16, two streams |
-| JPEG/MP4/WebM/MP3 | — | — |
+| AVI | uncompressed RGB (24/32-bit), MJPEG (`MJPG`/`mjpg`) | RGB24 + PCM16, two streams |
+| MP4/MOV/MKV/WebM | — | — |
+| MP3/AAC/FLAC/OGG | — | — |
 
-Source formats are detected by content, not by extension.
+Source formats are detected by content, not by extension. AVI files that use
+another compression fourcc fail with `E_MEDIA` naming the codec; they are never
+half-decoded.
 
 ## Architecture
 
@@ -276,7 +288,7 @@ src/journal.rs    crash-safe jobs, PID liveness, step adoption, resume
 src/limits.rs     machine detection, plan calculation, syscall enforcement
 src/audio.rs      overlay mixer, gain/pan/trim, peak guard
 src/render.rs     clip lookup, compositor, frame caching, writers
-src/media/        png, bmp, pnm, wav, apng, avi, shared Image/blend/fit
+src/media/        png, bmp, pnm, wav, apng, avi, gif, jpeg, shared Image/blend/fit
 ```
 
 There is no build script, no `build.rs`, no C code and no vendored library.
@@ -297,17 +309,20 @@ All errors:
 | `E_NOT_FOUND` | Missing project, clip, job, checkpoint or file. |
 | `E_CONFLICT` | Undo/redo empty, output already exists, job done. |
 | `E_IO` | Filesystem failure. |
-| `E_MEDIA` | Unsupported/missing media, decode failure, not-yet-decoded video. |
+| `E_MEDIA` | Unsupported/missing media, decode failure, video codec not implemented. |
 | `E_FORMAT` | Requested output codec/container not implemented. |
 
 ## Roadmap
 
-1. Moving-picture decode for AVI (raw/MJPEG) and a minimal H.264 baseline
-   decoder; then MP4 remux/encode.
-2. GIF and MJPEG encoders.
-3. Transitions (crossfade, wipes) in the compositor.
-4. Text, overlays and keyframed audio.
-5. Per-clip audio from decoded video, mixing with overlays.
+1. MJPEG AVI encoding, then H.264 baseline decode/encode and MP4.
+2. Transitions (crossfade, wipes) in the compositor.
+3. Text, overlays and keyframed audio.
+4. Per-clip audio from decoded video, mixing with overlays.
+5. HEVC/VP9 and streaming containers.
+
+See [`PARITY.md`](PARITY.md) for an honest feature-by-feature status against
+Premiere Pro, DaVinci Resolve and the JavaScript Logic Edit, including what is
+deliberately out of scope.
 
 The goal is unchanged: a single static binary that edits and renders media with
 no external executables, ever.
