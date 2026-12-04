@@ -7,6 +7,7 @@ pub mod avi_reader;
 pub mod bmp;
 pub mod gif;
 pub mod jpeg;
+pub mod jpeg_encode;
 pub mod png;
 pub mod pnm;
 pub mod video;

@@ -28,7 +28,7 @@ logic-edit render --out out.apng
 6. Long renders: run with `--progress` and keep the job id. If the process is
    killed, run `jobs list` then `jobs resume <id>`.
 7. Do not invent output formats. `.mp4`/`.mov`/`.mkv`/`.webm` are rejected with
-   `E_FORMAT`; use `.apng`, `.gif`, `.avi`, a PNG sequence or `.wav`.
+   `E_FORMAT`; use `.png`/`.jpg`, `.apng`, `.gif`, `.avi`, a PNG sequence or `.wav`.
 8. Compute limits are applied to the render process. `--mem` is the only hard
    memory cap; without it the value is advisory.
 
@@ -141,7 +141,7 @@ logic-edit render --out <target> [--range a:b] [--time t]
 
 | Extension | Output | Frames source |
 |---|---|---|
-| `.png`, `.bmp`, `.ppm` | one composited frame at `--time` | one |
+| `.png`, `.jpg`, `.bmp`, `.ppm` | one composited frame at `--time` | one |
 | `.apng` | animated PNG | cached PNG frames → APNG |
 | `.gif` | animated GIF | cached PNG frames → GIF |
 | `.avi` | RGB24 video + PCM16 audio | cached PNG frames → AVI |
@@ -374,7 +374,7 @@ logic-edit jobs resume "$ID"
 | Need | Status | If unavailable |
 |---|---|---|
 | Colour/image clips | full | — |
-| PNG/BMP/PNM/JPEG stills | full | JPEG is decode-only; render to PNG |
+| PNG/BMP/PNM/JPEG stills | full decode; JPEG/PNG/BMP/PNM encode | — |
 | GIF stills/animations | full decode + encode | `E_MEDIA` names the failure |
 | WAV audio | full | `E_MEDIA` names the unsupported encoding |
 | APNG/GIF/AVI/WAV/sequence | full | — |

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Native baseline JPEG encoder (4:4:4, quality 90) and `.jpg`/`.jpeg` still
+  output. No external codec is used.
+
 ## 0.0.1 — 2026-12-04
 
 First public release of the self-reliant native engine.

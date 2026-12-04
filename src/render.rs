@@ -49,6 +49,7 @@ impl RenderOptions {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Format {
     Png,
+    Jpeg,
     Bmp,
     Ppm,
     Apng,
@@ -69,6 +70,7 @@ fn format_for(out: &str) -> Result<Format> {
         .to_ascii_lowercase();
     Ok(match ext.as_str() {
         "png" => Format::Png,
+        "jpg" | "jpeg" => Format::Jpeg,
         "bmp" => Format::Bmp,
         "ppm" | "pgm" => Format::Ppm,
         "apng" => Format::Apng,
@@ -175,7 +177,7 @@ pub fn render(project: &Project, opts: &RenderOptions, limits: &LimitPlan, progr
     plan.set("limits", limits.to_json());
     let steps: Vec<&str> = match format {
         Format::Wav => vec!["mix", "finish"],
-        Format::Png | Format::Bmp | Format::Ppm => vec!["composite", "finish"],
+        Format::Png | Format::Jpeg | Format::Bmp | Format::Ppm => vec!["composite", "finish"],
         Format::Apng | Format::Avi | Format::Gif => vec!["frames", "encode", "finish"],
         Format::Sequence => vec!["frames", "finish"],
     };
@@ -186,7 +188,7 @@ pub fn render(project: &Project, opts: &RenderOptions, limits: &LimitPlan, progr
 
     let started = std::time::Instant::now();
     let result = match format {
-        Format::Png | Format::Bmp | Format::Ppm => {
+        Format::Png | Format::Jpeg | Format::Bmp | Format::Ppm => {
             render_single(project, opts, format, width, height, total)
         }
         Format::Apng => render_apng(project, opts, width, height, fps, from, to, progress),
@@ -240,12 +242,14 @@ fn render_single(
     let out = project.resolve(&opts.out);
     let data = match format {
         Format::Png => png::encode(&frame)?,
+        Format::Jpeg => media::jpeg_encode::encode(&frame, 90)?,
         Format::Bmp => media::bmp::encode(&frame),
         _ => media::pnm::encode_ppm(&frame),
     };
     write_atomic(&out, &data)?;
     let name = match format {
         Format::Png => "png",
+        Format::Jpeg => "jpeg",
         Format::Bmp => "bmp",
         _ => "ppm",
     };

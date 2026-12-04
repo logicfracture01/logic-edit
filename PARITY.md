@@ -83,7 +83,7 @@ guessing or a corrupt output file is a bug.
 
 | Target | Rust | JS Logic Edit | Notes |
 |---|---|---|---|
-| PNG / BMP / PPM still | yes | yes | atomic write |
+| PNG / JPEG / BMP / PPM still | yes | yes | atomic write; JPEG is baseline 4:4:4 |
 | PNG sequence | yes | yes | resumable |
 | APNG | yes | yes | full-frame RGBA |
 | GIF | yes | yes | 256-colour palette per frame |

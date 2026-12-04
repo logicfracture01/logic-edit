@@ -58,6 +58,7 @@ logic-edit add --src cover.png --type image --duration 4
 logic-edit audio add music.wav --start 2.5 --volume 0.8 --pan 0
 
 logic-edit info
+logic-edit render --out cover.jpg     # still JPEG
 logic-edit render --out out.apng      # animated PNG
 logic-edit render --out out.gif       # GIF
 logic-edit render --out out.avi       # uncompressed RGB AVI + PCM audio
@@ -123,7 +124,7 @@ logic-edit render --out <target> [--range a:b] [--time t] [--fit contain|cover|s
 
 | Target | Result |
 |---|---|
-| `*.png`, `*.bmp`, `*.ppm` | One frame at `--time` (default 0). |
+| `*.png`, `*.jpg`, `*.bmp`, `*.ppm` | One frame at `--time` (default 0). |
 | `*.apng` | Animated PNG, full range. |
 | `*.gif` | Animated GIF, full range (256-colour palette per frame). |
 | `*.avi` | Uncompressed 24-bit RGB AVI; PCM audio if overlays exist. |
@@ -265,7 +266,7 @@ source of truth.
 | PNG | 8/16-bit gray, RGB, palette, gray+alpha, RGBA, all filters, non-interlaced | RGBA8 |
 | BMP | 24/32-bit BI_RGB, 8-bit palette | 24-bit |
 | PNM | P2/P3/P5/P6, 8/16-bit | P6 |
-| JPEG | baseline + progressive, gray/YCbCr/RGB, 4:4:4/4:2:2/4:2:0/4:1:1, restarts | — |
+| JPEG | baseline + progressive, gray/YCbCr/RGB, 4:4:4/4:2:2/4:2:0/4:1:1, restarts | baseline 4:4:4 (quality 90) |
 | GIF | 87a/89a, LZW, interlace, transparency, animation | 89a, 256-colour palette |
 | WAV | PCM 8/16/24/32, float32/64, extensible | PCM16 |
 | APNG | — | full-frame RGBA |
