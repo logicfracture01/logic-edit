@@ -389,18 +389,17 @@ fn lzw_decode(data: &[u8], min_code: usize, expected: usize) -> Result<Vec<u8>> 
 // ─────────────────────────────── encode ───────────────────────────────
 
 /// Encode RGBA frames. Delay is derived from `fps`; a 0 fps falls back to 10.
-pub fn encode(frames: &[Image], fps: f64, loop_forever: bool) -> Result<Vec<u8>> {
-    if frames.is_empty() {
-        return Err(LogicError::invalid("GIF needs at least one frame"));
-    }
-    let w = frames[0].width;
-    let h = frames[0].height;
+/// Frame delay in hundredths of a second, matching the GIF spec.
+pub fn delay_for(fps: f64) -> u16 {
+    let fps = if fps > 0.0 { fps } else { 10.0 };
+    ((100.0 / fps).round() as u16).max(1)
+}
+
+/// GIF89a header: logical screen descriptor and optional loop extension.
+pub fn encode_header(w: u32, h: u32, loop_forever: bool) -> Result<Vec<u8>> {
     if w == 0 || h == 0 || w > 65535 || h > 65535 {
         return Err(LogicError::invalid("GIF canvas must be 1..65535 px"));
     }
-    let fps = if fps > 0.0 { fps } else { 10.0 };
-    let delay = ((100.0 / fps).round() as u16).max(1);
-
     let mut out = Vec::new();
     out.extend_from_slice(b"GIF89a");
     out.extend_from_slice(&(w as u16).to_le_bytes());
@@ -414,43 +413,72 @@ pub fn encode(frames: &[Image], fps: f64, loop_forever: bool) -> Result<Vec<u8>>
         out.extend_from_slice(b"NETSCAPE2.0");
         out.extend_from_slice(&[0x03, 0x01, 0x00, 0x00, 0x00]);
     }
+    Ok(out)
+}
+
+/// One image block, independent of the other frames. `delay` comes from
+/// [`delay_for`]; the caller writes the header first and the trailer last.
+pub fn encode_frame(frame: &Image, delay: u16) -> Result<Vec<u8>> {
+    if frame.width == 0 || frame.height == 0 {
+        return Err(LogicError::invalid("GIF frame must be non-empty"));
+    }
+    let w = frame.width;
+    let h = frame.height;
+    let (palette, indices) = quantize(frame);
+    let table_bits = {
+        let mut exp = 1u8;
+        while (1usize << exp) < palette.len() {
+            exp += 1;
+        }
+        exp.clamp(1, 8)
+    };
+    let table_len = 1usize << table_bits;
+    let mut out = Vec::new();
+    out.extend_from_slice(&[0x21, 0xF9, 0x04, 0x04]); // disposal 1, no transparency
+    out.extend_from_slice(&delay.to_le_bytes());
+    out.push(0); // transparent index (unused)
+    out.push(0); // block terminator
+    out.push(0x2C);
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(w as u16).to_le_bytes());
+    out.extend_from_slice(&(h as u16).to_le_bytes());
+    out.push(0x80 | (table_bits - 1)); // local table, no interlace
+    for i in 0..table_len {
+        let c = palette.get(i).copied().unwrap_or([0, 0, 0]);
+        out.extend_from_slice(&c);
+    }
+    let min_code = table_bits.max(2);
+    out.push(min_code);
+    let packed = lzw_encode(&indices, min_code as usize);
+    for chunk in packed.chunks(255) {
+        out.push(chunk.len() as u8);
+        out.extend_from_slice(chunk);
+    }
+    out.push(0);
+    Ok(out)
+}
+
+/// Trailer byte closing a GIF stream.
+pub const TRAILER: u8 = 0x3B;
+
+/// Encode RGBA frames. Delay is derived from `fps`; a 0 fps falls back to 10.
+#[allow(dead_code)]
+pub fn encode(frames: &[Image], fps: f64, loop_forever: bool) -> Result<Vec<u8>> {
+    if frames.is_empty() {
+        return Err(LogicError::invalid("GIF needs at least one frame"));
+    }
+    let w = frames[0].width;
+    let h = frames[0].height;
+    let delay = delay_for(fps);
+    let mut out = encode_header(w, h, loop_forever)?;
     for frame in frames {
         if frame.width != w || frame.height != h {
             return Err(LogicError::invalid("all GIF frames must share one canvas size"));
         }
-        let (palette, indices) = quantize(frame);
-        let table_bits = {
-            let mut exp = 1u8;
-            while (1usize << exp) < palette.len() {
-                exp += 1;
-            }
-            exp.clamp(1, 8)
-        };
-        let table_len = 1usize << table_bits;
-        out.extend_from_slice(&[0x21, 0xF9, 0x04, 0x04]); // disposal 1, no transparency
-        out.extend_from_slice(&delay.to_le_bytes());
-        out.push(0); // transparent index (unused)
-        out.push(0); // block terminator
-        out.push(0x2C);
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&(w as u16).to_le_bytes());
-        out.extend_from_slice(&(h as u16).to_le_bytes());
-        out.push(0x80 | (table_bits - 1)); // local table, no interlace
-        for i in 0..table_len {
-            let c = palette.get(i).copied().unwrap_or([0, 0, 0]);
-            out.extend_from_slice(&c);
-        }
-        let min_code = table_bits.max(2);
-        out.push(min_code);
-        let packed = lzw_encode(&indices, min_code as usize);
-        for chunk in packed.chunks(255) {
-            out.push(chunk.len() as u8);
-            out.extend_from_slice(chunk);
-        }
-        out.push(0);
+        out.extend_from_slice(&encode_frame(frame, delay)?);
     }
-    out.push(0x3B);
+    out.push(TRAILER);
     Ok(out)
 }
 

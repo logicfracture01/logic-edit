@@ -287,6 +287,9 @@ Rules:
   target that the engine may use for buffer sizing.
 - `--nice` uses `setpriority`; `--affinity` uses `sched_setaffinity`.
 - `--cpu-time` uses `RLIMIT_CPU`.
+- Frame compositing and PNG/JPEG encoding use `workers` threads; output order is
+  fixed and results are deterministic. Still images are decoded once and shared.
+  `--threads 1` forces the sequential path.
 - The report `applied.ok` is false if any syscall was denied; the render still
   proceeds. Surface that to the user.
 

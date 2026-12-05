@@ -1,5 +1,42 @@
 # Changelog
 
+## Unreleased
+
+### Rendering speed
+
+- Frames composite and PNG/JPEG-encode in parallel on the limiter's worker
+  plan (`--threads` caps it). Output order is fixed, still images are decoded
+  once and shared, and `--threads 1` keeps the sequential path for low-RAM
+  devices. Measured at 640x360/120 frames: PNG sequence 10.7 s -> 2.3 s, MJPEG
+  AVI 11.0 s -> 3.5 s, GIF 15.4 s -> 5.9 s.
+- Removed a full image clone per frame, scaled stills straight into the layer
+  instead of a full-size intermediate, added a direct rectangle fill for colour
+  clips and an allocation-free keyframe lookup. Transition overlap and timeline
+  starts are computed in one pass instead of cloning the transition list per
+  clip.
+
+### Bug fixes
+
+- `split` now moves a following transition onto the right half and splits
+  `transform.keyframes` at the cut (shifted to the right half's local time, with
+  a boundary value), instead of leaving an orphaned transition and duplicating
+  keyframes onto both halves.
+- `move`/`remove`/`add` prune transitions that no longer have a following clip,
+  dedupe them and clamp durations after neighbour changes, so they cannot make
+  `save` fail.
+- `history` converts snapshot millisecond names to seconds, so `at` is a real
+  ISO timestamp.
+- `parse_time` rejects negative/empty/fractional non-final colon components.
+- `validate` rejects duplicate clip ids and duplicate transitions after a clip.
+- `parse_color` and `parse_size` reject non-ASCII input instead of panicking on
+  a byte slice.
+- Bilinear scaling is premultiplied, so transparent pixels no longer bleed
+  coloured halos into opaque edges.
+- `frame_intact` checks the PNG signature and trailing `IEND` chunk instead of
+  reading the whole file, so a frame truncated by a crash is re-rendered.
+- `render --time` with a non-finite value returns `E_INVALID` instead of
+  drawing the background.
+
 ## 0.0.2 — 2026-12-05
 
 - Native baseline JPEG encoder (4:4:4, quality 90) and `.jpg`/`.jpeg` still

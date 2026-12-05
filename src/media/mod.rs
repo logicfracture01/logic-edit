@@ -246,6 +246,35 @@ pub fn blit(dst: &mut Image, src: &Image, x: i32, y: i32, w: u32, h: u32, opacit
     }
 }
 
+/// Fill an axis-aligned rectangle with a solid colour, honouring alpha.
+pub fn fill_rect(dst: &mut Image, x: i32, y: i32, w: u32, h: u32, rgba: [u8; 4], opacity: f64) {
+    if w == 0 || h == 0 || rgba[3] == 0 {
+        return;
+    }
+    let opacity = opacity.clamp(0.0, 1.0);
+    let x0 = x.max(0);
+    let y0 = y.max(0);
+    let x1 = (x + w as i32).min(dst.width as i32);
+    let y1 = (y + h as i32).min(dst.height as i32);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let mut px = rgba;
+    if opacity < 1.0 {
+        px[3] = (px[3] as f64 * opacity).round() as u8;
+    }
+    if px[3] == 0 {
+        return;
+    }
+    for dy in y0..y1 {
+        let row = (dy as usize) * (dst.width as usize);
+        for dx in x0..x1 {
+            let at = (row + dx as usize) * 4;
+            blend(&mut dst.pixels[at..at + 4], px);
+        }
+    }
+}
+
 /// Draw an image into a canvas region using contain/cover/stretch.
 #[allow(dead_code)]
 pub fn draw_fit(

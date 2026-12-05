@@ -21,6 +21,8 @@ use crate::project::{clip_duration, Project};
 use crate::util::{parse_time, round, LogicError, Result};
 use std::collections::HashMap;
 use std::fs::{self, File};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -197,15 +199,24 @@ pub fn render(project: &Project, opts: &RenderOptions, limits: &LimitPlan, progr
     journal.mark_step(&job_id, 0, Status::Running, None, None)?;
 
     let started = std::time::Instant::now();
+    let sched = schedule(project);
     let result = match format {
         Format::Png | Format::Jpeg | Format::Bmp | Format::Ppm => {
-            render_single(project, opts, format, width, height, total)
+            render_single(project, &sched, opts, format, width, height, total)
         }
-        Format::Apng => render_apng(project, opts, width, height, fps, from, to, progress),
-        Format::Avi => render_avi(project, opts, width, height, fps, from, to, progress),
-        Format::Gif => render_gif(project, opts, width, height, fps, from, to, progress),
+        Format::Apng => render_apng(
+            project, &sched, opts, width, height, fps, from, to, progress, limits.workers,
+        ),
+        Format::Avi => render_avi(
+            project, &sched, opts, width, height, fps, from, to, progress, limits.workers,
+        ),
+        Format::Gif => render_gif(
+            project, &sched, opts, width, height, fps, from, to, progress, limits.workers,
+        ),
         Format::Wav => render_wav(project, opts),
-        Format::Sequence => render_sequence(project, opts, width, height, fps, from, to, progress),
+        Format::Sequence => render_sequence(
+            project, &sched, opts, width, height, fps, from, to, progress, limits.workers,
+        ),
     };
 
     let seconds = round(started.elapsed().as_secs_f64());
@@ -241,6 +252,7 @@ pub fn render(project: &Project, opts: &RenderOptions, limits: &LimitPlan, progr
 
 fn render_single(
     project: &Project,
+    sched: &Schedule,
     opts: &RenderOptions,
     format: Format,
     width: u32,
@@ -251,7 +263,7 @@ fn render_single(
         return Err(LogicError::invalid("render --time must be a finite number"));
     }
     let t = opts.time.clamp(0.0, (total - 1e-6).max(0.0));
-    let frame = composite_frame(project, t, width, height, opts.fit, &mut Cache::new())?;
+    let frame = composite_frame(project, sched, t, width, height, opts.fit, &mut Cache::new())?;
     let out = project.resolve(&opts.out);
     let data = match format {
         Format::Png => png::encode(&frame)?,
@@ -270,7 +282,7 @@ fn render_single(
 }
 
 struct Cache {
-    images: HashMap<String, Image>,
+    images: HashMap<String, std::sync::Arc<Image>>,
     videos: HashMap<String, media::video::Video>,
 }
 
@@ -281,11 +293,17 @@ impl Cache {
             videos: HashMap::new(),
         }
     }
-    fn image(&mut self, path: &str) -> Result<Image> {
+    fn with_images(images: HashMap<String, std::sync::Arc<Image>>) -> Cache {
+        Cache {
+            images,
+            videos: HashMap::new(),
+        }
+    }
+    fn image(&mut self, path: &str) -> Result<std::sync::Arc<Image>> {
         if let Some(img) = self.images.get(path) {
             return Ok(img.clone());
         }
-        let img = media::load(path)?;
+        let img = std::sync::Arc::new(media::load(path)?);
         self.images.insert(path.to_string(), img.clone());
         Ok(img)
     }
@@ -306,30 +324,45 @@ impl Cache {
                 format: "?",
             }))
     }
-    fn video_frame(&mut self, path: &str, index: usize) -> Result<Image> {
-        self.videos
+    fn video_frame(&mut self, path: &str, index: usize) -> Result<std::sync::Arc<Image>> {
+        let frame = self
+            .videos
             .get(path)
             .ok_or_else(|| LogicError::new("E_MEDIA", "video was not opened"))?
-            .frame(index)
+            .frame(index)?;
+        Ok(std::sync::Arc::new(frame))
     }
 }
 
-/// Timeline spans: `(clip index, start, end)` after transition overlaps.
-fn spans(project: &Project) -> Vec<(usize, f64, f64)> {
+/// Per-render timeline layout: clip spans and outgoing transition kinds.
+struct Schedule {
+    spans: Vec<(usize, f64, f64)>,
+    transitions: Vec<Option<(String, f64)>>,
+}
+
+fn schedule(project: &Project) -> Schedule {
     let clips = project.timeline();
-    let mut out = Vec::with_capacity(clips.len());
+    let overlaps = project.overlaps();
+    let mut spans = Vec::with_capacity(clips.len());
+    let mut transitions = vec![None; clips.len()];
     let mut start = 0.0;
     for (i, clip) in clips.iter().enumerate() {
         let dur = clip_duration(clip);
-        out.push((i, start, start + dur));
-        start += dur - project.overlap_after(clip);
+        spans.push((i, start, start + dur));
+        if overlaps[i] > 0.0 {
+            if let Some((kind, _)) = project.transition_after(clip) {
+                transitions[i] = Some((kind, overlaps[i]));
+            }
+        }
+        start += dur - overlaps[i];
     }
-    out
+    Schedule { spans, transitions }
 }
 
 /// Composite one frame at absolute timeline time `t`.
 fn composite_frame(
     project: &Project,
+    schedule: &Schedule,
     t: f64,
     width: u32,
     height: u32,
@@ -347,7 +380,7 @@ fn composite_frame(
     let mut canvas = Image::filled(width, height, bg);
 
     let clips = project.timeline();
-    let spans = spans(project);
+    let spans = &schedule.spans;
     let active: Vec<(usize, f64)> = spans
         .iter()
         .filter(|(_, start, end)| t >= *start && t < *end)
@@ -368,9 +401,10 @@ fn composite_frame(
         };
         let prev_index = active[k - 1].0;
         let transition = if *index == prev_index + 1 {
-            project
-                .transition_after(&clips[prev_index])
+            schedule.transitions[prev_index]
+                .as_ref()
                 .filter(|(_, d)| t >= spans[*index].1 && *d > 0.0)
+                .cloned()
         } else {
             None
         };
@@ -429,9 +463,13 @@ fn render_clip(
             let c = media::parse_color(raw)?;
             let (rw, rh) = fitted_size_scaled(width, height, scale);
             let (x, y) = position(tr, width, height, rw, rh, local);
-            let mut solid = Image::filled(rw, rh, c);
-            apply_opacity(&mut solid, opacity);
-            blit_layer(&mut layer, &solid, x, y, rotate, width, height);
+            if rotate.abs() < 0.0001 {
+                media::fill_rect(&mut layer, x, y, rw, rh, c, opacity);
+            } else {
+                let mut solid = Image::filled(rw, rh, c);
+                apply_opacity(&mut solid, opacity);
+                blit_layer(&mut layer, &solid, x, y, rotate, width, height);
+            }
         }
         "image" => {
             let src = clip.get("src").and_then(|v| v.as_str()).unwrap_or("");
@@ -444,10 +482,15 @@ fn render_clip(
             let w = ((w as f64 * scale).round() as u32).max(1);
             let h = ((h as f64 * scale).round() as u32).max(1);
             let (x, y) = position(tr, width, height, w, h, local);
-            let mut scaled = Image::new(w, h);
-            media::blit(&mut scaled, &image, 0, 0, w, h, 1.0);
-            apply_opacity(&mut scaled, opacity);
-            blit_layer(&mut layer, &scaled, x, y, rotate, width, height);
+            if rotate.abs() < 0.0001 {
+                // Scale straight into the layer; no full-size intermediate.
+                media::blit(&mut layer, &image, x, y, w, h, opacity);
+            } else {
+                let mut scaled = Image::new(w, h);
+                media::blit(&mut scaled, &image, 0, 0, w, h, 1.0);
+                apply_opacity(&mut scaled, opacity);
+                blit_layer(&mut layer, &scaled, x, y, rotate, width, height);
+            }
         }
         "video" => {
             let src = clip.get("src").and_then(|v| v.as_str()).unwrap_or("");
@@ -466,10 +509,14 @@ fn render_clip(
             let w = ((w as f64 * scale).round() as u32).max(1);
             let h = ((h as f64 * scale).round() as u32).max(1);
             let (x, y) = position(tr, width, height, w, h, local);
-            let mut scaled = Image::new(w, h);
-            media::blit(&mut scaled, &image, 0, 0, w, h, 1.0);
-            apply_opacity(&mut scaled, opacity);
-            blit_layer(&mut layer, &scaled, x, y, rotate, width, height);
+            if rotate.abs() < 0.0001 {
+                media::blit(&mut layer, &image, x, y, w, h, opacity);
+            } else {
+                let mut scaled = Image::new(w, h);
+                media::blit(&mut scaled, &image, 0, 0, w, h, 1.0);
+                apply_opacity(&mut scaled, opacity);
+                blit_layer(&mut layer, &scaled, x, y, rotate, width, height);
+            }
         }
         other => {
             return Err(LogicError::invalid(format!(
@@ -659,61 +706,71 @@ fn keyframe_value(tr: &Json, key: &str, local: f64) -> Option<Json> {
     if points.is_empty() {
         return None;
     }
-    let mut sorted: Vec<(f64, &Json)> = points
-        .iter()
-        .filter_map(|p| {
-            let t = p.get("t").and_then(|v| v.as_f64())?;
-            let v = p.get("v")?;
-            Some((t, v))
-        })
-        .collect();
-    if sorted.is_empty() {
-        return None;
-    }
-    sorted.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-    if local <= sorted[0].0 {
-        return Some(sorted[0].1.clone());
-    }
-    if local >= sorted[sorted.len() - 1].0 {
-        return Some(sorted[sorted.len() - 1].1.clone());
-    }
-    for pair in sorted.windows(2) {
-        let (t0, v0) = pair[0];
-        let (t1, v1) = pair[1];
-        if local >= t0 && local <= t1 && t1 > t0 {
-            let mut f = (local - t0) / (t1 - t0);
-            match easing {
-                "hold" => f = 0.0,
-                "smooth" => f = f * f * (3.0 - 2.0 * f),
-                _ => {}
-            }
-            match (v0, v1) {
-                (Json::Str(a), Json::Str(b)) => {
-                    let na = a.trim_end_matches('%').parse::<f64>().ok()?;
-                    let nb = b.trim_end_matches('%').parse::<f64>().ok()?;
-                    let pct = a.ends_with('%') || b.ends_with('%');
-                    return Some(Json::Num(na + (nb - na) * f)).map(|n| {
-                        if pct {
-                            Json::Str(format!("{}%", n.as_f64().unwrap_or(0.0)))
-                        } else {
-                            n
-                        }
-                    });
-                }
-                _ => {
-                    let na = v0.as_f64()?;
-                    let nb = v1.as_f64()?;
-                    return Some(Json::Num(na + (nb - na) * f));
-                }
-            }
+    // One linear pass, no allocation or sort: find the enclosing pair.
+    let mut first: Option<(f64, &Json)> = None;
+    let mut last: Option<(f64, &Json)> = None;
+    let mut lo: Option<(f64, &Json)> = None;
+    let mut hi: Option<(f64, &Json)> = None;
+    for p in points {
+        let Some(t) = p.get("t").and_then(|v| v.as_f64()) else {
+            continue;
+        };
+        let Some(v) = p.get("v") else { continue };
+        if first.map_or(true, |(ft, _)| t < ft) {
+            first = Some((t, v));
+        }
+        if last.map_or(true, |(lt, _)| t > lt) {
+            last = Some((t, v));
+        }
+        if t <= local && lo.map_or(true, |(lt, _)| t > lt) {
+            lo = Some((t, v));
+        }
+        if t >= local && hi.map_or(true, |(ht, _)| t < ht) {
+            hi = Some((t, v));
         }
     }
-    None
+    let (first_t, first_v) = first?;
+    let (last_t, last_v) = last?;
+    if local <= first_t {
+        return Some(first_v.clone());
+    }
+    if local >= last_t {
+        return Some(last_v.clone());
+    }
+    let (t0, v0) = lo?;
+    let (t1, v1) = hi?;
+    if t1 <= t0 {
+        return Some(v1.clone());
+    }
+    let mut f = (local - t0) / (t1 - t0);
+    match easing {
+        "hold" => f = 0.0,
+        "smooth" => f = f * f * (3.0 - 2.0 * f),
+        _ => {}
+    }
+    match (v0, v1) {
+        (Json::Str(a), Json::Str(b)) => {
+            let na = a.trim_end_matches('%').parse::<f64>().ok()?;
+            let nb = b.trim_end_matches('%').parse::<f64>().ok()?;
+            let v = na + (nb - na) * f;
+            if a.ends_with('%') || b.ends_with('%') {
+                Some(Json::Str(format!("{}%", v)))
+            } else {
+                Some(Json::num(v))
+            }
+        }
+        _ => {
+            let na = v0.as_f64()?;
+            let nb = v1.as_f64()?;
+            Some(Json::num(na + (nb - na) * f))
+        }
+    }
 }
 
 /// Render frames to PNG cache first; intact files from a killed run are reused.
 fn prepare_frames(
     project: &Project,
+    sched: &Schedule,
     opts: &RenderOptions,
     width: u32,
     height: u32,
@@ -721,6 +778,7 @@ fn prepare_frames(
     from: f64,
     frames: u32,
     progress: bool,
+    workers: usize,
 ) -> Result<Vec<PathBuf>> {
     let key = format!(
         "{}-{}x{}-{}",
@@ -735,21 +793,197 @@ fn prepare_frames(
     );
     let dir = project.dir.join(crate::project::STATE_DIR).join("frames").join(key);
     fs::create_dir_all(&dir).map_err(|e| LogicError::io(format!("cache dir: {}", e)))?;
-    let mut cache = Cache::new();
-    let mut paths = Vec::with_capacity(frames as usize);
-    for i in 0..frames {
-        let path = dir.join(format!("{:06}.png", i + 1));
-        if !opts.overwrite && frame_intact(&path) {
-            paths.push(path);
-            progress_tick(progress, i as u64 + 1, frames as u64);
+    render_frames(
+        project,
+        sched,
+        opts,
+        width,
+        height,
+        fps,
+        from,
+        frames,
+        progress,
+        workers,
+        |i| dir.join(format!("{:06}.png", i + 1)),
+    )
+}
+
+fn prepare_jpeg_frames(
+    project: &Project,
+    sched: &Schedule,
+    opts: &RenderOptions,
+    width: u32,
+    height: u32,
+    fps: f64,
+    from: f64,
+    frames: u32,
+    progress: bool,
+    workers: usize,
+) -> Result<Vec<PathBuf>> {
+    let key = format!(
+        "{}-{}x{}-{}-mjpeg",
+        Path::new(&opts.out)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("out")
+            .replace(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_', "_"),
+        width,
+        height,
+        (fps * 1000.0).round() as i64
+    );
+    let dir = project.dir.join(crate::project::STATE_DIR).join("frames").join(key);
+    fs::create_dir_all(&dir).map_err(|e| LogicError::io(format!("cache dir: {}", e)))?;
+    render_encoded_frames(
+        project,
+        sched,
+        opts,
+        width,
+        height,
+        fps,
+        from,
+        frames,
+        progress,
+        workers,
+        |i| dir.join(format!("{:06}.jpg", i + 1)),
+        jpeg_intact,
+        |img| media::jpeg_encode::encode(img, 85),
+    )
+}
+
+/// Preload every still referenced by an image clip once; workers share the
+/// decoded pixels through `Arc` instead of decoding per worker.
+fn preload_images(project: &Project) -> Result<HashMap<String, Arc<Image>>> {
+    let mut out = HashMap::new();
+    for clip in project.timeline() {
+        if clip.get("type").and_then(|v| v.as_str()) != Some("image") {
             continue;
         }
-        let t = from + i as f64 / fps;
-        let frame = composite_frame(project, t, width, height, opts.fit, &mut cache)?;
-        let data = png::encode(&frame)?;
-        write_atomic(&path, &data)?;
-        paths.push(path);
-        progress_tick(progress, i as u64 + 1, frames as u64);
+        let Some(src) = clip.get("src").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if src.is_empty() {
+            continue;
+        }
+        let key = project.resolve(src).to_string_lossy().to_string();
+        if out.contains_key(&key) {
+            continue;
+        }
+        let img = media::load(&key)?;
+        out.insert(key, Arc::new(img));
+    }
+    Ok(out)
+}
+
+/// Render `frames` into `dest(i)` with up to `workers` threads. Frames are
+/// independent so output is deterministic; existing intact files are reused.
+#[allow(clippy::too_many_arguments)]
+fn render_frames<F>(
+    project: &Project,
+    sched: &Schedule,
+    opts: &RenderOptions,
+    width: u32,
+    height: u32,
+    fps: f64,
+    from: f64,
+    frames: u32,
+    progress: bool,
+    workers: usize,
+    dest: F,
+) -> Result<Vec<PathBuf>>
+where
+    F: Fn(u32) -> PathBuf + Sync,
+{
+    render_encoded_frames(
+        project, sched, opts, width, height, fps, from, frames, progress, workers, dest,
+        frame_intact,
+        png::encode,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_encoded_frames<F, I, E>(
+    project: &Project,
+    sched: &Schedule,
+    opts: &RenderOptions,
+    width: u32,
+    height: u32,
+    fps: f64,
+    from: f64,
+    frames: u32,
+    progress: bool,
+    workers: usize,
+    dest: F,
+    intact: I,
+    encode: E,
+) -> Result<Vec<PathBuf>>
+where
+    F: Fn(u32) -> PathBuf + Sync,
+    I: Fn(&Path) -> bool + Sync,
+    E: Fn(&Image) -> Result<Vec<u8>> + Sync,
+{
+    let paths: Vec<PathBuf> = (0..frames).map(|i| dest(i)).collect();
+    let total = frames as usize;
+    if total == 0 {
+        return Ok(paths);
+    }
+    let shared = Arc::new(preload_images(project)?);
+    let done = AtomicU64::new(0);
+    let first_error: Mutex<Option<LogicError>> = Mutex::new(None);
+    let workers = workers.max(1).min(total);
+    let chunk = total.div_ceil(workers);
+    std::thread::scope(|scope| {
+        for w in 0..workers {
+            let lo = w * chunk;
+            let hi = ((w + 1) * chunk).min(total);
+            if lo >= hi {
+                continue;
+            }
+            let shared = Arc::clone(&shared);
+            let paths = &paths;
+            let done = &done;
+            let first_error = &first_error;
+            let intact = &intact;
+            let encode = &encode;
+            scope.spawn(move || {
+                let mut cache = Cache::with_images((*shared).clone());
+                for i in lo..hi {
+                    let path = &paths[i];
+                    let ok = if !opts.overwrite && intact(path) {
+                        true
+                    } else {
+                        let result = (|| -> Result<()> {
+                            let t = from + i as f64 / fps;
+                            let frame = composite_frame(
+                                project, sched, t, width, height, opts.fit, &mut cache,
+                            )?;
+                            let data = encode(&frame)?;
+                            write_atomic(path, &data)
+                        })();
+                        match result {
+                            Ok(()) => true,
+                            Err(e) => {
+                                if let Ok(mut slot) = first_error.lock() {
+                                    if slot.is_none() {
+                                        *slot = Some(e);
+                                    }
+                                }
+                                false
+                            }
+                        }
+                    };
+                    let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    progress_tick(progress, n, frames as u64);
+                    if !ok {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    if let Ok(slot) = first_error.into_inner() {
+        if let Some(e) = slot {
+            return Err(e);
+        }
     }
     Ok(paths)
 }
@@ -776,6 +1010,7 @@ fn frame_count(from: f64, to: f64, fps: f64) -> u32 {
 
 fn render_apng(
     project: &Project,
+    sched: &Schedule,
     opts: &RenderOptions,
     width: u32,
     height: u32,
@@ -783,10 +1018,13 @@ fn render_apng(
     from: f64,
     to: f64,
     progress: bool,
+    workers: usize,
 ) -> Result<(u64, String)> {
     let frames = frame_count(from, to, fps);
     let out = project.resolve(&opts.out);
-    let paths = prepare_frames(project, opts, width, height, fps, from, frames, progress)?;
+    let paths = prepare_frames(
+        project, sched, opts, width, height, fps, from, frames, progress, workers,
+    )?;
     let file = File::create(&out).map_err(|e| LogicError::io(format!("cannot create output: {}", e)))?;
     let mut writer = ApngAnimation::new(BufWriter::new(file), width, height, fps, frames)?;
     for p in &paths {
@@ -803,6 +1041,7 @@ fn render_apng(
 
 fn render_avi(
     project: &Project,
+    sched: &Schedule,
     opts: &RenderOptions,
     width: u32,
     height: u32,
@@ -810,13 +1049,17 @@ fn render_avi(
     from: f64,
     to: f64,
     progress: bool,
+    workers: usize,
 ) -> Result<(u64, String)> {
     let frames = frame_count(from, to, fps);
     let out = project.resolve(&opts.out);
-    let paths = prepare_frames(project, opts, width, height, fps, from, frames, progress)?;
     let file = File::create(&out).map_err(|e| LogicError::io(format!("cannot create output: {}", e)))?;
     let audio = avi_audio(project, from, to, fps, frames)?;
     if opts.mjpeg {
+        // Encode JPEGs in parallel; the writer only concatenates them.
+        let paths = prepare_jpeg_frames(
+            project, sched, opts, width, height, fps, from, frames, progress, workers,
+        )?;
         let mut writer = MjpegAviWriter::new_with_audio(
             BufWriter::new(file),
             width,
@@ -826,9 +1069,8 @@ fn render_avi(
             audio,
         )?;
         for p in &paths {
-            let img =
-                png::decode(&fs::read(p).map_err(|e| LogicError::io(format!("cache read: {}", e)))?)?;
-            let jpeg = media::jpeg_encode::encode(&img, 85)?;
+            let jpeg =
+                fs::read(p).map_err(|e| LogicError::io(format!("cache read: {}", e)))?;
             writer.add_frame(&jpeg)?;
         }
         let mut buffered = writer.finish()?;
@@ -838,6 +1080,9 @@ fn render_avi(
         clear_cache(&paths);
         return Ok((frames as u64, "avi".to_string()));
     }
+    let paths = prepare_frames(
+        project, sched, opts, width, height, fps, from, frames, progress, workers,
+    )?;
     let mut writer =
         AviWriter::new_with_audio(BufWriter::new(file), width, height, fps, frames, audio)?;
     for p in &paths {
@@ -854,6 +1099,7 @@ fn render_avi(
 
 fn render_gif(
     project: &Project,
+    sched: &Schedule,
     opts: &RenderOptions,
     width: u32,
     height: u32,
@@ -861,18 +1107,77 @@ fn render_gif(
     from: f64,
     to: f64,
     progress: bool,
+    workers: usize,
 ) -> Result<(u64, String)> {
     let frames = frame_count(from, to, fps);
     let out = project.resolve(&opts.out);
-    let paths = prepare_frames(project, opts, width, height, fps, from, frames, progress)?;
-    let mut images = Vec::with_capacity(paths.len());
-    for p in &paths {
-        images.push(png::decode(
-            &fs::read(p).map_err(|e| LogicError::io(format!("cache read: {}", e)))?,
-        )?);
+    let paths = prepare_frames(
+        project, sched, opts, width, height, fps, from, frames, progress, workers,
+    )?;
+    // Quantize + LZW is per frame, so run it across workers and keep only the
+    // header/trailer and concatenation in the main thread. This avoids holding
+    // every decoded frame in memory.
+    let delay = media::gif::delay_for(fps);
+    let parts: Vec<PathBuf> = paths.iter().map(|p| p.with_extension("gifpart")).collect();
+    let total = parts.len();
+    let done = AtomicU64::new(0);
+    let first_error: Mutex<Option<LogicError>> = Mutex::new(None);
+    let workers = workers.max(1).min(total.max(1));
+    let chunk = total.div_ceil(workers);
+    std::thread::scope(|scope| {
+        for w in 0..workers {
+            let lo = w * chunk;
+            let hi = ((w + 1) * chunk).min(total);
+            if lo >= hi {
+                continue;
+            }
+            let paths = &paths;
+            let parts = &parts;
+            let done = &done;
+            let first_error = &first_error;
+            scope.spawn(move || {
+                for i in lo..hi {
+                    let result = (|| -> Result<()> {
+                        let bytes = fs::read(&paths[i])
+                            .map_err(|e| LogicError::io(format!("cache read: {}", e)))?;
+                        let img = png::decode(&bytes)?;
+                        let block = media::gif::encode_frame(&img, delay)?;
+                        write_atomic(&parts[i], &block)
+                    })();
+                    let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    progress_tick(progress, n, total as u64);
+                    if let Err(e) = result {
+                        if let Ok(mut slot) = first_error.lock() {
+                            if slot.is_none() {
+                                *slot = Some(e);
+                            }
+                        }
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    if let Ok(slot) = first_error.into_inner() {
+        if let Some(e) = slot {
+            return Err(e);
+        }
     }
-    let data = media::gif::encode(&images, fps, true)?;
-    write_atomic(&out, &data)?;
+    let mut file = BufWriter::new(
+        File::create(&out).map_err(|e| LogicError::io(format!("cannot create output: {}", e)))?,
+    );
+    file.write_all(&media::gif::encode_header(width, height, true)?)
+        .map_err(|e| LogicError::io(format!("gif header: {}", e)))?;
+    for part in &parts {
+        let data =
+            fs::read(part).map_err(|e| LogicError::io(format!("gif part read: {}", e)))?;
+        file.write_all(&data)
+            .map_err(|e| LogicError::io(format!("gif write: {}", e)))?;
+    }
+    file.write_all(&[media::gif::TRAILER])
+        .map_err(|e| LogicError::io(format!("gif trailer: {}", e)))?;
+    file.flush()
+        .map_err(|e| LogicError::io(format!("gif flush: {}", e)))?;
     clear_cache(&paths);
     Ok((frames as u64, "gif".to_string()))
 }
@@ -913,6 +1218,7 @@ fn avi_audio(
 
 fn render_sequence(
     project: &Project,
+    sched: &Schedule,
     opts: &RenderOptions,
     width: u32,
     height: u32,
@@ -920,6 +1226,7 @@ fn render_sequence(
     from: f64,
     to: f64,
     progress: bool,
+    workers: usize,
 ) -> Result<(u64, String)> {
     let frames = frame_count(from, to, fps);
     let pattern = if opts.out.contains("%d") {
@@ -929,23 +1236,11 @@ fn render_sequence(
     };
     let dir = pattern.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| project.dir.clone());
     fs::create_dir_all(&dir).map_err(|e| LogicError::io(format!("cannot create frames dir: {}", e)))?;
-    let mut cache = Cache::new();
-    let mut written = 0u64;
-    for i in 0..frames {
-        let path = frame_path(&pattern, i + 1);
-        if !opts.overwrite && frame_intact(&path) {
-            written += 1;
-            progress_tick(progress, i as u64 + 1, frames as u64);
-            continue;
-        }
-        let t = from + i as f64 / fps;
-        let frame = composite_frame(project, t, width, height, opts.fit, &mut cache)?;
-        let data = png::encode(&frame)?;
-        write_atomic(&path, &data)?;
-        written += 1;
-        progress_tick(progress, i as u64 + 1, frames as u64);
-    }
-    Ok((written, "sequence".to_string()))
+    let paths = render_frames(
+        project, sched, opts, width, height, fps, from, frames, progress, workers,
+        |i| frame_path(&pattern, i + 1),
+    )?;
+    Ok((paths.len() as u64, "sequence".to_string()))
 }
 
 fn frame_path(pattern: &Path, n: u32) -> PathBuf {
@@ -979,6 +1274,27 @@ fn frame_intact(path: &Path) -> bool {
     }
     let mut tail = [0u8; 12];
     f.read_exact(&mut tail).is_ok() && &tail[4..8] == b"IEND"
+}
+
+fn jpeg_intact(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let Ok(len) = f.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    if len < 4 {
+        return false;
+    }
+    let mut head = [0u8; 2];
+    if f.read_exact(&mut head).is_err() || head != [0xFF, 0xD8] {
+        return false;
+    }
+    if f.seek(SeekFrom::End(-2)).is_err() {
+        return false;
+    }
+    let mut tail = [0u8; 2];
+    f.read_exact(&mut tail).is_ok() && tail == [0xFF, 0xD9]
 }
 
 fn progress_tick(enabled: bool, done: u64, total: u64) {
@@ -1198,7 +1514,7 @@ mod tests {
         let a = p
             .add_clip(make_clip(None, Some("color"), 1.0, "#ff0000").unwrap(), None)
             .unwrap();
-        let b = p
+        let _b = p
             .add_clip(make_clip(None, Some("color"), 1.0, "#0000ff").unwrap(), None)
             .unwrap();
         p.set_transition(
@@ -1216,7 +1532,7 @@ mod tests {
         let mid = png::decode(&fs::read(dir.join("mid.png")).unwrap()).unwrap();
         assert_eq!(mid.pixel(2, 2), [128, 0, 128, 255]);
 
-        let mut opts = RenderOptions::from_flags("clip.avi");
+        let opts = RenderOptions::from_flags("clip.avi");
         let r = render(&p, &opts, &plan(), false).unwrap();
         assert_eq!(r.frames, 15);
         assert!(dir.join("clip.avi").exists());
@@ -1356,7 +1672,8 @@ mod tests {
             data,
         };
         let mut cache = Cache::new();
-        let frame = composite_frame(&p2, 0.5, 4, 4, Fit::Contain, &mut cache).unwrap();
+        let sched = schedule(&p2);
+        let frame = composite_frame(&p2, &sched, 0.5, 4, 4, Fit::Contain, &mut cache).unwrap();
         let px = frame.pixel(0, 0);
         assert!(px[0].abs_diff(128) <= 1, "red blend: {:?}", px);
         assert!(px[1].abs_diff(128) <= 1, "green blend: {:?}", px);

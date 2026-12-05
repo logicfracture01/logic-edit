@@ -5,7 +5,7 @@
 
 use crate::json::{self, Json};
 use crate::util::{iso_from_secs, iso_now, round, short_id, LogicError, Result};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -207,6 +207,7 @@ impl Project {
     }
 
     pub fn with_starts(&self) -> Vec<Json> {
+        let overlaps = self.overlaps();
         let mut t = 0.0;
         let mut rows = Vec::new();
         for (index, clip) in self.timeline().iter().enumerate() {
@@ -214,9 +215,38 @@ impl Project {
             row.set("index", Json::Int(index as i64));
             row.set("start", Json::num(round(t)));
             rows.push(row);
-            t += clip_duration(clip) - self.overlap_after(clip);
+            t += clip_duration(clip) - overlaps[index];
         }
         rows
+    }
+
+    /// Overlap contributed by each clip's outgoing transition, indexed by clip.
+    /// Computed in one pass so callers do not clone the transition list per clip.
+    pub fn overlaps(&self) -> Vec<f64> {
+        let clips = self.timeline();
+        let mut out = vec![0.0; clips.len()];
+        if clips.len() < 2 {
+            return out;
+        }
+        let mut index: HashMap<&str, usize> = HashMap::new();
+        for (i, c) in clips.iter().enumerate() {
+            if let Some(id) = c.get("id").and_then(|v| v.as_str()) {
+                index.insert(id, i);
+            }
+        }
+        if let Some(list) = self.data.get("transitions").and_then(|v| v.as_arr()) {
+            for tr in list {
+                let Some(id) = tr.get("after").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let Some(&i) = index.get(id) else { continue };
+                let Some(next) = clips.get(i + 1) else { continue };
+                let max = clip_duration(&clips[i]).min(clip_duration(next)) * 0.9;
+                let d = tr.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                out[i] = d.clamp(0.0, max);
+            }
+        }
+        out
     }
 
     /// Transition records, in timeline order.
@@ -340,23 +370,12 @@ impl Project {
     }
 
     pub fn duration(&self) -> f64 {
-        let clips = self.timeline();
-        let mut total: f64 = clips.iter().map(clip_duration).sum();
-        if let Some(transitions) = self.data.get("transitions").and_then(|v| v.as_arr()) {
-            for tr in transitions {
-                let after = tr.get("after").and_then(|v| v.as_str()).unwrap_or("");
-                let Some(i) = clips
-                    .iter()
-                    .position(|c| c.get("id").and_then(|v| v.as_str()) == Some(after))
-                else {
-                    continue;
-                };
-                let Some(next) = clips.get(i + 1) else { continue };
-                let max_d = clip_duration(&clips[i]).min(clip_duration(next)) * 0.9;
-                let d = tr.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                total -= d.min(max_d);
-            }
-        }
+        let total: f64 = self
+            .timeline()
+            .iter()
+            .map(clip_duration)
+            .sum::<f64>()
+            - self.overlaps().iter().sum::<f64>();
         round(total.max(0.0))
     }
 
@@ -1161,9 +1180,9 @@ mod tests {
     fn move_and_remove_prune_dangling_transitions() {
         let dir = tempdir();
         let mut p = Project::create(&dir, None, None, None, None).unwrap();
-        let a = clip_of(&mut p, "#ff0000", 1.0);
+        let _a = clip_of(&mut p, "#ff0000", 1.0);
         let b = clip_of(&mut p, "#00ff00", 1.0);
-        let c = clip_of(&mut p, "#0000ff", 1.0);
+        let _c = clip_of(&mut p, "#0000ff", 1.0);
         p.set_transition(&b, "fade", 0.5).unwrap();
         // Move b to the end: its transition no longer has a following clip.
         p.move_clip(&b, 2).unwrap();
@@ -1177,7 +1196,6 @@ mod tests {
         p.remove_clip(&d).unwrap();
         assert!(p.transitions().is_empty());
         p.save().unwrap();
-        let _ = a;
         fs::remove_dir_all(&dir).ok();
     }
 
