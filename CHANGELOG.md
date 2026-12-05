@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.0.2 — 2026-12-05
 
 - Native baseline JPEG encoder (4:4:4, quality 90) and `.jpg`/`.jpeg` still
   output. No external codec is used.
