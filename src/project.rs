@@ -5,6 +5,7 @@
 
 use crate::json::{self, Json};
 use crate::util::{iso_from_secs, iso_now, round, short_id, LogicError, Result};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -375,6 +376,7 @@ impl Project {
             None => self.timeline().len(),
         };
         self.timeline_mut().insert(at, clip.clone());
+        self.normalize_transitions();
         Ok(clip)
     }
 
@@ -393,6 +395,7 @@ impl Project {
                     && tr.get("before").and_then(|v| v.as_str()) != Some(id)
             });
         }
+        self.normalize_transitions();
         Ok(removed)
     }
 
@@ -407,6 +410,7 @@ impl Project {
         let clip = clips.remove(from);
         let at = to.min(clips.len());
         clips.insert(at, clip);
+        self.normalize_transitions();
         Ok(at)
     }
 
@@ -477,6 +481,13 @@ impl Project {
         let mut right = clip.clone();
         let left_id = short_id();
         let right_id = short_id();
+        if let Some(tr) = clip.get("transform") {
+            let (lt, rt) = Self::split_keyframes(tr, at);
+            if lt.get("keyframes").is_some() || rt.get("keyframes").is_some() {
+                left.set("transform", lt);
+                right.set("transform", rt);
+            }
+        }
         left.set("id", Json::str(left_id.clone()));
         left.set("duration", Json::num(round(at)));
         right.set("id", Json::str(right_id.clone()));
@@ -485,7 +496,130 @@ impl Project {
         let clips = self.timeline_mut();
         clips[index] = left;
         clips.insert(index + 1, right);
+        // A transition that followed the original clip now follows the right half.
+        if let Some(trs) = self.data.get_mut("transitions").and_then(|v| v.as_arr_mut()) {
+            for tr in trs.iter_mut() {
+                if tr.get("after").and_then(|v| v.as_str()) == Some(id) {
+                    tr.set("after", Json::str(right_id.clone()));
+                }
+            }
+        }
+        self.normalize_transitions();
         Ok((left_id, right_id))
+    }
+
+    /// Drop transitions that no longer have a following clip, clamp durations
+    /// to 90% of the (possibly changed) neighbours, and drop duplicates.
+    fn normalize_transitions(&mut self) {
+        let clips: Vec<(String, f64)> = self
+            .timeline()
+            .iter()
+            .map(|c| {
+                (
+                    c.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    clip_duration(c),
+                )
+            })
+            .collect();
+        let index_of = |id: &str| clips.iter().position(|(cid, _)| cid == id);
+        let Some(list) = self.data.get_mut("transitions").and_then(|v| v.as_arr_mut()) else {
+            return;
+        };
+        if list.is_empty() {
+            return;
+        }
+        let old = std::mem::take(list);
+        let mut seen = HashSet::new();
+        for mut tr in old {
+            let after = tr
+                .get("after")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let Some(i) = index_of(&after) else { continue };
+            if i + 1 >= clips.len() || !seen.insert(after.clone()) {
+                continue;
+            }
+            let max = clips[i].1.min(clips[i + 1].1) * 0.9;
+            let d = tr.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            if !(d > 0.0) || !d.is_finite() || max <= 0.0 {
+                continue;
+            }
+            tr.set("duration", Json::num(round(d.min(max))));
+            list.push(tr);
+        }
+    }
+
+    /// Split clip-local keyframes at `at`, shifting the right half back to 0.
+    fn split_keyframes(tr: &Json, at: f64) -> (Json, Json) {
+        let mut left = tr.clone();
+        let mut right = tr.clone();
+        let Some(kf) = tr.get("keyframes").and_then(|v| v.as_obj()) else {
+            return (left, right);
+        };
+        let mut left_kf = Json::obj();
+        let mut right_kf = Json::obj();
+        for (prop, arr) in kf {
+            let Some(points) = arr.as_arr() else { continue };
+            let mut pts: Vec<(f64, Json)> = points
+                .iter()
+                .filter_map(|p| {
+                    let t = p.get("t").and_then(|v| v.as_f64())?;
+                    let v = p.get("v")?.clone();
+                    Some((t, v))
+                })
+                .collect();
+            if pts.is_empty() {
+                continue;
+            }
+            pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            let easing = tr
+                .get("easing")
+                .and_then(|e| e.get(prop))
+                .and_then(|v| v.as_str())
+                .unwrap_or("linear");
+            let mut l: Vec<Json> = Vec::new();
+            let mut r: Vec<Json> = Vec::new();
+            for (t, v) in &pts {
+                if *t < at - 1e-9 {
+                    l.push(keyframe_point(*t, v));
+                } else if *t > at + 1e-9 {
+                    r.push(keyframe_point(t - at, v));
+                }
+            }
+            // Value exactly at the cut, so the animation stays continuous.
+            let mut boundary: Option<Json> = pts
+                .iter()
+                .find(|(t, _)| (*t - at).abs() <= 1e-9)
+                .map(|(_, v)| v.clone());
+            if boundary.is_none() {
+                let before = pts.iter().rev().find(|(t, _)| *t < at);
+                let after = pts.iter().find(|(t, _)| *t > at);
+                boundary = match (before, after) {
+                    (Some((t0, v0)), Some((t1, v1))) => {
+                        let f = if *t1 > *t0 { (at - *t0) / (*t1 - *t0) } else { 0.0 };
+                        interpolate_value(v0, v1, ease_value(easing, f))
+                    }
+                    (Some((_, v)), None) | (None, Some((_, v))) => Some(v.clone()),
+                    (None, None) => None,
+                };
+            }
+            if let Some(v) = boundary {
+                l.push(keyframe_point(at, &v));
+                r.push(keyframe_point(0.0, &v));
+            }
+            l.sort_by(|a, b| ky_t(a).partial_cmp(&ky_t(b)).unwrap_or(std::cmp::Ordering::Equal));
+            r.sort_by(|a, b| ky_t(a).partial_cmp(&ky_t(b)).unwrap_or(std::cmp::Ordering::Equal));
+            if !l.is_empty() {
+                left_kf.set(prop, Json::Arr(l));
+            }
+            if !r.is_empty() {
+                right_kf.set(prop, Json::Arr(r));
+            }
+        }
+        left.set("keyframes", left_kf);
+        right.set("keyframes", right_kf);
+        (left, right)
     }
 
     pub fn undo(&mut self) -> Result<String> {
@@ -548,7 +682,7 @@ impl Project {
                     .unwrap_or(0);
                 let mut row = Json::obj();
                 row.set("name", Json::str(name));
-                row.set("at", Json::str(iso_from_secs(epoch)));
+                row.set("at", Json::str(iso_from_secs(epoch / 1000)));
                 row
             })
             .collect()
@@ -711,13 +845,29 @@ pub fn validate(data: &Json) -> Result<()> {
         }
     }
     let timeline = data.get("timeline").and_then(|v| v.as_arr()).unwrap();
+    let mut ids = HashSet::new();
     for (i, clip) in timeline.iter().enumerate() {
         validate_clip(clip, i)?;
+        let id = clip.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        if !ids.insert(id.to_string()) {
+            return Err(LogicError::invalid(format!(
+                "clip #{}: duplicate id \"{}\"",
+                i + 1,
+                id
+            )));
+        }
     }
     if let Some(list) = data.get("transitions").and_then(|v| v.as_arr()) {
+        let mut afters = HashSet::new();
         for (i, tr) in list.iter().enumerate() {
             let where_ = format!("transition #{}", i + 1);
             let after = tr.get("after").and_then(|v| v.as_str()).unwrap_or("");
+            if !afters.insert(after.to_string()) {
+                return Err(LogicError::invalid(format!(
+                    "{}: more than one transition after \"{}\"",
+                    where_, after
+                )));
+            }
             let Some(at) = timeline
                 .iter()
                 .position(|c| c.get("id").and_then(|v| v.as_str()) == Some(after))
@@ -745,6 +895,45 @@ pub fn validate(data: &Json) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn ky_t(p: &Json) -> f64 {
+    p.get("t").and_then(|v| v.as_f64()).unwrap_or(0.0)
+}
+
+fn keyframe_point(t: f64, v: &Json) -> Json {
+    let mut p = Json::obj();
+    p.set("t", Json::num(round(t)));
+    p.set("v", v.clone());
+    p
+}
+
+fn ease_value(easing: &str, f: f64) -> f64 {
+    match easing {
+        "hold" => 0.0,
+        "smooth" => f * f * (3.0 - 2.0 * f),
+        _ => f,
+    }
+}
+
+fn value_number(v: &Json) -> Option<(f64, bool)> {
+    match v {
+        Json::Num(n) => Some((*n, false)),
+        Json::Int(i) => Some((*i as f64, false)),
+        Json::Str(s) => Some((s.trim_end_matches('%').parse().ok()?, s.ends_with('%'))),
+        _ => None,
+    }
+}
+
+fn interpolate_value(a: &Json, b: &Json, f: f64) -> Option<Json> {
+    let (na, pa) = value_number(a)?;
+    let (nb, pb) = value_number(b)?;
+    let v = na + (nb - na) * f;
+    if pa || pb {
+        Some(Json::str(format!("{}%", round(v))))
+    } else {
+        Some(Json::num(round(v)))
+    }
 }
 
 fn validate_clip(clip: &Json, i: usize) -> Result<()> {
@@ -883,6 +1072,159 @@ mod tests {
         assert_eq!(p.timeline().len(), 1);
         p.add_marker(2.0, "beat").unwrap();
         assert_eq!(p.data.get("markers").unwrap().as_arr().unwrap().len(), 1);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    fn clip_of(p: &mut Project, color: &str, dur: f64) -> String {
+        let c = p
+            .add_clip(make_clip(None, Some("color"), dur, color).unwrap(), None)
+            .unwrap();
+        clip_id(&c).to_string()
+    }
+
+    #[test]
+    fn split_keeps_transition_and_duration_valid() {
+        let dir = tempdir();
+        let mut p = Project::create(&dir, None, None, None, None).unwrap();
+        let a = clip_of(&mut p, "#ff0000", 1.0);
+        let b = clip_of(&mut p, "#00ff00", 1.0);
+        let c = clip_of(&mut p, "#0000ff", 1.0);
+        p.set_transition(&b, "fade", 0.5).unwrap();
+        let (left, right) = p.split_clip(&b, 0.4).unwrap();
+        assert_eq!(p.timeline().len(), 4);
+        let afters: Vec<String> = p
+            .transitions()
+            .iter()
+            .map(|t| t.get("after").and_then(|v| v.as_str()).unwrap().to_string())
+            .collect();
+        assert_eq!(afters, vec![right.clone()]);
+        assert_ne!(left, right);
+        assert!(p.transition_after(p.find_clip(&right).unwrap().1).is_some());
+        assert_eq!(p.duration(), 2.5);
+        p.save().unwrap();
+        let reloaded = Project::load(&p.file).unwrap();
+        assert_eq!(reloaded.timeline().len(), 4);
+        let _ = c;
+        let _ = a;
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn split_shifts_keyframes_between_halves() {
+        let dir = tempdir();
+        let mut p = Project::create(&dir, None, None, None, None).unwrap();
+        let id = clip_of(&mut p, "#ff0000", 2.0);
+        {
+            let clip = p.clip_mut(&id).unwrap();
+            let mut kf = Json::obj();
+            kf.set(
+                "opacity",
+                Json::Arr(vec![
+                    keyframe_point(0.0, &Json::num(0.0)),
+                    keyframe_point(1.0, &Json::num(0.5)),
+                    keyframe_point(2.0, &Json::num(1.0)),
+                ]),
+            );
+            let mut tr = Json::obj();
+            tr.set("keyframes", kf);
+            clip.set("transform", tr);
+        }
+        let (left, right) = p.split_clip(&id, 1.0).unwrap();
+        let opacity = |pid: &str| {
+            p.find_clip(pid)
+                .unwrap()
+                .1
+                .get("transform")
+                .unwrap()
+                .get("keyframes")
+                .unwrap()
+                .get("opacity")
+                .unwrap()
+                .as_arr()
+                .unwrap()
+                .clone()
+        };
+        let l = opacity(&left);
+        let r = opacity(&right);
+        assert_eq!(l.len(), 2);
+        assert_eq!(l[1].get("t").unwrap().as_f64(), Some(1.0));
+        assert_eq!(l[1].get("v").unwrap().as_f64(), Some(0.5));
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0].get("t").unwrap().as_f64(), Some(0.0));
+        assert_eq!(r[0].get("v").unwrap().as_f64(), Some(0.5));
+        assert_eq!(r[1].get("t").unwrap().as_f64(), Some(1.0));
+        assert_eq!(r[1].get("v").unwrap().as_f64(), Some(1.0));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn move_and_remove_prune_dangling_transitions() {
+        let dir = tempdir();
+        let mut p = Project::create(&dir, None, None, None, None).unwrap();
+        let a = clip_of(&mut p, "#ff0000", 1.0);
+        let b = clip_of(&mut p, "#00ff00", 1.0);
+        let c = clip_of(&mut p, "#0000ff", 1.0);
+        p.set_transition(&b, "fade", 0.5).unwrap();
+        // Move b to the end: its transition no longer has a following clip.
+        p.move_clip(&b, 2).unwrap();
+        assert!(p.transitions().is_empty());
+        p.save().unwrap();
+        // Rebuild a transition on the clip before the last, then remove the
+        // last clip; the transition must not survive without a follower.
+        let d = clip_of(&mut p, "#111111", 1.0);
+        p.set_transition(&b, "fade", 0.5).unwrap();
+        assert_eq!(p.transitions().len(), 1);
+        p.remove_clip(&d).unwrap();
+        assert!(p.transitions().is_empty());
+        p.save().unwrap();
+        let _ = a;
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn history_timestamps_are_seconds_not_millis() {
+        let dir = tempdir();
+        let p = Project::create(&dir, None, None, None, None).unwrap();
+        p.snapshot().unwrap();
+        let at = p.history()[0]
+            .get("at")
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string();
+        assert!(at.starts_with("20"), "{at}");
+        let year: i32 = at[..4].parse().unwrap();
+        assert!((2020..2100).contains(&year), "{at}");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rejects_duplicate_ids_and_duplicate_transitions() {
+        let dir = tempdir();
+        let mut p = Project::create(&dir, None, None, None, None).unwrap();
+        let a = clip_of(&mut p, "#ff0000", 1.0);
+        let b = clip_of(&mut p, "#00ff00", 1.0);
+        let mut dup = p.timeline()[1].clone();
+        dup.set("id", Json::str(a.clone()));
+        p.data
+            .get_mut("timeline")
+            .and_then(|v| v.as_arr_mut())
+            .unwrap()
+            .push(dup);
+        assert!(validate(&p.data).is_err());
+        p.data
+            .get_mut("timeline")
+            .and_then(|v| v.as_arr_mut())
+            .unwrap()
+            .pop();
+        // Two transitions after the same clip.
+        let mut tr = Json::obj();
+        tr.set("after", Json::str(b.clone()));
+        tr.set("type", Json::str("fade"));
+        tr.set("duration", Json::num(0.2));
+        p.data
+            .set("transitions", Json::Arr(vec![tr.clone(), tr]));
+        assert!(validate(&p.data).is_err());
+        let _ = a;
         fs::remove_dir_all(&dir).ok();
     }
 

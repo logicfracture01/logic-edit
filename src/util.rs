@@ -148,9 +148,19 @@ pub fn parse_time(s: &str) -> Result<f64> {
         }
         let mut total = 0.0;
         for (i, p) in parts.iter().enumerate() {
+            if p.is_empty() {
+                return Err(LogicError::invalid(format!("bad time value \"{}\"", s)));
+            }
             let v: f64 = p
                 .parse()
                 .map_err(|_| LogicError::invalid(format!("bad time value \"{}\"", s)))?;
+            if !v.is_finite() || v < 0.0 {
+                return Err(LogicError::invalid(format!("bad time value \"{}\"", s)));
+            }
+            // Non-final components (hours/minutes) must be whole.
+            if i + 1 < parts.len() && v.fract() != 0.0 {
+                return Err(LogicError::invalid(format!("bad time value \"{}\"", s)));
+            }
             let scale = 60f64.powi((parts.len() - 1 - i) as i32);
             total += v * scale;
         }
@@ -227,6 +237,14 @@ mod tests {
         assert_eq!(parse_time("00:01:02.5").unwrap(), 62.5);
         assert_eq!(parse_time("2.25").unwrap(), 2.25);
         assert!(parse_time("x").is_err());
+        // Negative and out-of-range colon components are rejected.
+        assert!(parse_time("-1:30").is_err());
+        assert!(parse_time("1:-30").is_err());
+        assert!(parse_time("1:-0.5").is_err());
+        // Non-final components may not be fractional.
+        assert!(parse_time("1.5:30").is_err());
+        assert!(parse_time(":30").is_err());
+        assert!(parse_time("1::30").is_err());
         assert_eq!(fmt_time(62.5), "1:02.500");
     }
 
