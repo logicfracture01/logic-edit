@@ -14,7 +14,8 @@ use std::collections::HashMap;
 pub struct GifFrame {
     /// Frame delay in centiseconds (GIF's own unit).
     pub delay_cs: u16,
-    pub image: Image,
+    /// Shared so a video-clip frame lookup does not copy the whole canvas.
+    pub image: std::sync::Arc<Image>,
 }
 
 pub struct Gif {
@@ -196,7 +197,7 @@ pub fn decode(data: &[u8]) -> Result<Gif> {
                 }
                 frames.push(GifFrame {
                     delay_cs: delay.max(1),
-                    image: canvas.clone(),
+                    image: std::sync::Arc::new(canvas.clone()),
                 });
                 if disposal == 2 {
                     // Restore to background inside the frame rectangle.

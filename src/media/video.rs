@@ -64,14 +64,15 @@ impl Video {
     }
 
     /// Frame at `index`, clamped to the last frame so a clip that outlives its
-    /// source holds the final picture instead of failing.
-    pub fn frame(&self, index: usize) -> Result<Image> {
+    /// source holds the final picture instead of failing. Frames are shared so
+    /// stored GIF frames cost a refcount rather than a full copy.
+    pub fn frame(&self, index: usize) -> Result<std::sync::Arc<Image>> {
         match self {
             Video::Avi(a) => {
                 if a.is_empty() {
                     return Err(LogicError::new("E_MEDIA", "AVI has no frames"));
                 }
-                a.frame(index.min(a.len() - 1))
+                Ok(std::sync::Arc::new(a.frame(index.min(a.len() - 1))?))
             }
             Video::Gif(g) => {
                 if g.frames.is_empty() {

@@ -296,6 +296,9 @@ fn render_single(
 struct Cache {
     images: HashMap<String, std::sync::Arc<Image>>,
     videos: HashMap<String, media::video::Video>,
+    /// Last video frame served. Consecutive output frames often ask for the
+    /// same source index (low-fps source on a high-fps timeline, or a hold).
+    last_frame: Option<(String, usize, std::sync::Arc<Image>)>,
 }
 
 impl Cache {
@@ -303,12 +306,14 @@ impl Cache {
         Cache {
             images: HashMap::new(),
             videos: HashMap::new(),
+            last_frame: None,
         }
     }
     fn with_images(images: HashMap<String, std::sync::Arc<Image>>) -> Cache {
         Cache {
             images,
             videos: HashMap::new(),
+            last_frame: None,
         }
     }
     fn image(&mut self, path: &str) -> Result<std::sync::Arc<Image>> {
@@ -337,12 +342,18 @@ impl Cache {
             }))
     }
     fn video_frame(&mut self, path: &str, index: usize) -> Result<std::sync::Arc<Image>> {
+        if let Some((last_path, last_index, image)) = &self.last_frame {
+            if last_path == path && *last_index == index {
+                return Ok(image.clone());
+            }
+        }
         let frame = self
             .videos
             .get(path)
             .ok_or_else(|| LogicError::new("E_MEDIA", "video was not opened"))?
             .frame(index)?;
-        Ok(std::sync::Arc::new(frame))
+        self.last_frame = Some((path.to_string(), index, frame.clone()));
+        Ok(frame)
     }
 }
 

@@ -79,6 +79,10 @@
 - Added a decoder robustness test that truncates and appends garbage to valid
   PNG/JPEG/BMP/PNM/GIF/WAV/AVI files at every byte, so malformed media always
   returns an error instead of aborting the process.
+- GIF video frames are stored and handed to the compositor as `Arc<Image>`, and
+  each worker keeps the last decoded video frame. A low-fps source on a
+  high-fps timeline (or a held frame) no longer copies or re-decodes the same
+  picture for every output frame.
 
 ## 0.0.2 — 2026-12-05
 
