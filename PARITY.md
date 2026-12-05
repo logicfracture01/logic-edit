@@ -43,7 +43,7 @@ guessing or a corrupt output file is a bug.
 | Fit contain / cover / stretch | yes | yes | yes | default `contain` |
 | Position / scale / opacity / rotate | yes | yes | yes | per clip |
 | Keyframes, linear interpolation | yes | yes | yes | opacity/position/scale/rotate |
-| Easing / bezier keyframes | no | no | yes | linear only |
+| Easing / bezier keyframes | partial | no | yes | linear, smoothstep and hold; no bezier |
 | Blend modes | no | partial | yes | normal over only |
 | Speed ramps / time remap curves | no | no | yes | constant speed only |
 | GPU compositing | no | n/a | yes | `--gpu` is recorded, no path |

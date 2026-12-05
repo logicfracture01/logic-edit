@@ -4,6 +4,8 @@
 
 - Native baseline JPEG encoder (4:4:4, quality 90) and `.jpg`/`.jpeg` still
   output. No external codec is used.
+- Keyframe easing: `transform.easing.<prop>` accepts `linear`, `smooth`
+  (smoothstep) or `hold` (step). Unknown easing is rejected on load.
 - Native clip grade (`grade <clip>`): brightness, contrast, saturation,
   gamma, hue, temperature, tint, shadows and highlights, applied before
   opacity. `grade.curves` and `cdl` fail with `E_INVALID` rather than being

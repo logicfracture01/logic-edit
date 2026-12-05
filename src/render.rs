@@ -664,6 +664,11 @@ fn transform_number(tr: Option<&Json>, key: &str, local: f64) -> Option<f64> {
 /// Linear interpolation over a clip-local keyframe list, clamped at the ends.
 fn keyframe_value(tr: &Json, key: &str, local: f64) -> Option<Json> {
     let points = tr.get("keyframes")?.get(key)?.as_arr()?;
+    let easing = tr
+        .get("easing")
+        .and_then(|e| e.get(key))
+        .and_then(|v| v.as_str())
+        .unwrap_or("linear");
     if points.is_empty() {
         return None;
     }
@@ -689,7 +694,12 @@ fn keyframe_value(tr: &Json, key: &str, local: f64) -> Option<Json> {
         let (t0, v0) = pair[0];
         let (t1, v1) = pair[1];
         if local >= t0 && local <= t1 && t1 > t0 {
-            let f = (local - t0) / (t1 - t0);
+            let mut f = (local - t0) / (t1 - t0);
+            match easing {
+                "hold" => f = 0.0,
+                "smooth" => f = f * f * (3.0 - 2.0 * f),
+                _ => {}
+            }
             match (v0, v1) {
                 (Json::Str(a), Json::Str(b)) => {
                     let na = a.trim_end_matches('%').parse::<f64>().ok()?;
@@ -1079,6 +1089,65 @@ mod tests {
         let r = render(&p, &opts, &plan(), false).unwrap();
         assert_eq!(r.format, "avi");
         assert!(fs::metadata(dir.join("clip.avi")).unwrap().len() > 100);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn keyframe_easing_smooth_hold_linear() {
+        let dir = tempdir();
+        let mut p = Project::create(&dir, Some("r"), Some(4.0), Some(4.0), Some(10.0)).unwrap();
+        let clip = p
+            .add_clip(make_clip(None, Some("color"), 2.0, "#ff0000").unwrap(), None)
+            .unwrap();
+        let id = clip.get("id").and_then(|v| v.as_str()).unwrap().to_string();
+        {
+            let c = p.clip_mut(&id).unwrap();
+            let mut keyframes = Json::obj();
+            keyframes.set(
+                "opacity",
+                Json::Arr(vec![
+                    {
+                        let mut k = Json::obj();
+                        k.set("t", Json::num(0.0));
+                        k.set("v", Json::num(0.0));
+                        k
+                    },
+                    {
+                        let mut k = Json::obj();
+                        k.set("t", Json::num(1.0));
+                        k.set("v", Json::num(1.0));
+                        k
+                    },
+                ]),
+            );
+            let mut tr = Json::obj();
+            tr.set("keyframes", keyframes);
+            let mut easing = Json::obj();
+            easing.set("opacity", Json::str("smooth"));
+            tr.set("easing", easing);
+            c.set("transform", tr);
+        }
+        p.save().unwrap();
+
+        let mut opts = RenderOptions::from_flags("smooth.png");
+        opts.time = 0.25;
+        render(&p, &opts, &plan(), false).unwrap();
+        let smooth = png::decode(&fs::read(dir.join("smooth.png")).unwrap()).unwrap();
+        assert_eq!(smooth.pixel(1, 1)[0], 40);
+
+        {
+            let c = p.clip_mut(&id).unwrap();
+            c.get_mut("transform")
+                .unwrap()
+                .get_mut("easing")
+                .unwrap()
+                .set("opacity", Json::str("hold"));
+        }
+        let mut opts = RenderOptions::from_flags("hold.png");
+        opts.time = 0.75;
+        render(&p, &opts, &plan(), false).unwrap();
+        let hold = png::decode(&fs::read(dir.join("hold.png")).unwrap()).unwrap();
+        assert_eq!(hold.pixel(1, 1), [0, 0, 0, 255]);
         fs::remove_dir_all(&dir).ok();
     }
 

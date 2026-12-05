@@ -766,6 +766,23 @@ fn validate_clip(clip: &Json, i: usize) -> Result<()> {
     if ty != "color" && clip.get("src").and_then(|v| v.as_str()).unwrap_or("").is_empty() {
         return Err(LogicError::invalid(format!("{}: missing src", where_)));
     }
+    if let Some(easing) = clip
+        .get("transform")
+        .and_then(|t| t.get("easing"))
+        .and_then(|e| e.as_obj())
+    {
+        for (prop, v) in easing {
+            match v.as_str() {
+                Some("linear" | "smooth" | "hold") => {}
+                _ => {
+                    return Err(LogicError::invalid(format!(
+                        "{}: transform.easing.{} must be linear, smooth or hold",
+                        where_, prop
+                    )))
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -894,6 +911,21 @@ mod tests {
         assert!(p.remove_transition(&a));
         assert_eq!(p.duration(), 4.0);
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rejects_unknown_easing() {
+        let mut clip = Json::obj();
+        clip.set("id", Json::str("x"));
+        clip.set("type", Json::str("color"));
+        clip.set("duration", Json::num(1.0));
+        let mut easing = Json::obj();
+        easing.set("opacity", Json::str("bezier"));
+        let mut tr = Json::obj();
+        tr.set("easing", easing);
+        clip.set("transform", tr);
+        assert!(validate_clip(&clip, 0).is_err());
+        fs::remove_dir_all(tempdir()).ok();
     }
 
     #[test]

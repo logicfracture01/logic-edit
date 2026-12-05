@@ -187,7 +187,9 @@ Fit and transforms:
 - `transform.scale` multiplies the fitted size.
 - `transform.x/y` accept px, `%`, `left|center|right|top|bottom`.
 - `transform.opacity` 0..1; `rotate` degrees.
-- `transform.keyframes.<prop>` is `[{t,v},…]`, linear, clip-local, clamped.
+- `transform.keyframes.<prop>` is `[{t,v},…]`, clip-local, clamped. Interpolation
+  is linear unless `transform.easing.<prop>` is `smooth` (smoothstep) or `hold`
+  (step, stays on the previous value until the next keyframe).
 
 ### 3.5 Jobs
 
@@ -402,6 +404,7 @@ logic-edit jobs resume "$ID"
 | Animations with H.264/VP9 | not yet | `E_FORMAT`; use `.apng`/`.gif`/`.avi` |
 | Video decode (mp4/mov/mkv/webm) | not yet | `E_MEDIA`; transcode externally first |
 | Transitions | native blend (`transition`) | 16 types; see `transition list` |
+| Keyframe easing | linear / smooth / hold | `transform.easing.<prop>` |
 | Clip grade | native (`grade`) | brightness/contrast/saturation/gamma/hue/temp/tint/shadows/highlights; curves/CDL rejected |
 | Text/titles | not yet | `E_INVALID`; burn text outside the editor for now |
 
