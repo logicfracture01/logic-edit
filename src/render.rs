@@ -21,7 +21,7 @@ use crate::project::{clip_duration, Project};
 use crate::util::{parse_time, round, LogicError, Result};
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
@@ -247,6 +247,9 @@ fn render_single(
     height: u32,
     total: f64,
 ) -> Result<(u64, String)> {
+    if !opts.time.is_finite() {
+        return Err(LogicError::invalid("render --time must be a finite number"));
+    }
     let t = opts.time.clamp(0.0, (total - 1e-6).max(0.0));
     let frame = composite_frame(project, t, width, height, opts.fit, &mut Cache::new())?;
     let out = project.resolve(&opts.out);
@@ -532,23 +535,7 @@ fn rotate_image(src: &Image, degrees: f64) -> Image {
 }
 
 fn bilinear(src: &Image, fx: f64, fy: f64) -> [u8; 4] {
-    let x0 = fx.floor().max(0.0) as u32;
-    let y0 = fy.floor().max(0.0) as u32;
-    let x1 = (x0 + 1).min(src.width - 1);
-    let y1 = (y0 + 1).min(src.height - 1);
-    let tx = (fx - x0 as f64).clamp(0.0, 1.0);
-    let ty = (fy - y0 as f64).clamp(0.0, 1.0);
-    let p00 = src.pixel(x0.min(src.width - 1), y0.min(src.height - 1));
-    let p10 = src.pixel(x1, y0.min(src.height - 1));
-    let p01 = src.pixel(x0.min(src.width - 1), y1);
-    let p11 = src.pixel(x1, y1);
-    let mut out = [0u8; 4];
-    for c in 0..4 {
-        let top = p00[c] as f64 * (1.0 - tx) + p10[c] as f64 * tx;
-        let bot = p01[c] as f64 * (1.0 - tx) + p11[c] as f64 * tx;
-        out[c] = (top * (1.0 - ty) + bot * ty).round().clamp(0.0, 255.0) as u8;
-    }
-    out
+    media::sample_bilinear(src, fx, fy)
 }
 
 fn position(
@@ -973,13 +960,25 @@ fn frame_path(pattern: &Path, n: u32) -> PathBuf {
 }
 
 fn frame_intact(path: &Path) -> bool {
-    match fs::metadata(path) {
-        Ok(m) if m.len() > 8 => match fs::read(path) {
-            Ok(head) => head.starts_with(b"\x89PNG\r\n\x1a\n"),
-            Err(_) => false,
-        },
-        _ => false,
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let Ok(len) = f.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    if len < 8 + 12 {
+        return false;
     }
+    let mut head = [0u8; 8];
+    if f.read_exact(&mut head).is_err() || &head != b"\x89PNG\r\n\x1a\n" {
+        return false;
+    }
+    // A PNG written before a crash has no trailing IEND chunk.
+    if f.seek(SeekFrom::End(-12)).is_err() {
+        return false;
+    }
+    let mut tail = [0u8; 12];
+    f.read_exact(&mut tail).is_ok() && &tail[4..8] == b"IEND"
 }
 
 fn progress_tick(enabled: bool, done: u64, total: u64) {
@@ -1170,6 +1169,25 @@ mod tests {
         let px = img.pixel(1, 1);
         assert_eq!(px[0], px[1]);
         assert_eq!(px[1], px[2]);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rejects_non_finite_time_and_truncated_cache_frames() {
+        let dir = tempdir();
+        let p = still_project(&dir);
+        let mut opts = RenderOptions::from_flags("nan.png");
+        opts.time = f64::NAN;
+        assert!(render(&p, &opts, &plan(), false).is_err());
+
+        let good = dir.join("good.png");
+        fs::write(&good, png::encode(&Image::filled(1, 1, [0, 0, 0, 255])).unwrap()).unwrap();
+        assert!(frame_intact(&good));
+        let bad = dir.join("bad.png");
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.extend_from_slice(&[0u8; 40]);
+        fs::write(&bad, &bytes).unwrap();
+        assert!(!frame_intact(&bad));
         fs::remove_dir_all(&dir).ok();
     }
 

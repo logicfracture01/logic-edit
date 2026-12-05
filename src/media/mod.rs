@@ -83,6 +83,9 @@ pub fn parse_color(s: &str) -> Result<[u8; 4]> {
         return Ok(c);
     }
     let hex = s.strip_prefix('#').unwrap_or(s);
+    if !hex.is_ascii() {
+        return Err(LogicError::invalid(format!("bad colour \"{}\"", s)));
+    }
     let parse2 = |a: usize| -> Result<u8> {
         u8::from_str_radix(hex.get(a..a + 2).unwrap_or("zz"), 16)
             .map_err(|_| LogicError::invalid(format!("bad colour \"{}\"", s)))
@@ -177,7 +180,7 @@ pub fn blend(dst: &mut [u8], src: [u8; 4]) {
 }
 
 /// Bilinear sample of `src` at fractional pixel coordinates, alpha-weighted.
-fn sample_bilinear(src: &Image, fx: f64, fy: f64) -> [u8; 4] {
+pub fn sample_bilinear(src: &Image, fx: f64, fy: f64) -> [u8; 4] {
     let x0 = fx.floor().max(0.0) as i64;
     let y0 = fy.floor().max(0.0) as i64;
     let x1 = (x0 + 1).min(src.width as i64 - 1);
@@ -190,12 +193,29 @@ fn sample_bilinear(src: &Image, fx: f64, fy: f64) -> [u8; 4] {
     let p10 = src.pixel(x1 as u32, y0);
     let p01 = src.pixel(x0, y1 as u32);
     let p11 = src.pixel(x1 as u32, y1 as u32);
+    // Interpolate in premultiplied space so transparent pixels do not bleed
+    // their (undefined) colour into an opaque neighbour.
+    let w00 = (1.0 - tx) * (1.0 - ty);
+    let w10 = tx * (1.0 - ty);
+    let w01 = (1.0 - tx) * ty;
+    let w11 = tx * ty;
+    let a00 = p00[3] as f64 / 255.0;
+    let a10 = p10[3] as f64 / 255.0;
+    let a01 = p01[3] as f64 / 255.0;
+    let a11 = p11[3] as f64 / 255.0;
+    let sum_a = w00 * a00 + w10 * a10 + w01 * a01 + w11 * a11;
     let mut out = [0u8; 4];
-    for c in 0..4 {
-        let top = p00[c] as f64 * (1.0 - tx) + p10[c] as f64 * tx;
-        let bot = p01[c] as f64 * (1.0 - tx) + p11[c] as f64 * tx;
-        out[c] = (top * (1.0 - ty) + bot * ty).round().clamp(0.0, 255.0) as u8;
+    if sum_a <= 0.0 {
+        return out;
     }
+    for c in 0..3 {
+        let v = w00 * a00 * p00[c] as f64
+            + w10 * a10 * p10[c] as f64
+            + w01 * a01 * p01[c] as f64
+            + w11 * a11 * p11[c] as f64;
+        out[c] = (v / sum_a).round().clamp(0.0, 255.0) as u8;
+    }
+    out[3] = (sum_a * 255.0).round().clamp(0.0, 255.0) as u8;
     out
 }
 
@@ -281,6 +301,9 @@ mod tests {
         assert_eq!(parse_color("transparent").unwrap()[3], 0);
         assert!(parse_color("#12345").is_err());
         assert!(parse_color("chartreuse").is_err());
+        // Multibyte input must be rejected, not panic on a byte slice.
+        assert!(parse_color("#√√√").is_err());
+        assert!(parse_color("\u{1f3a8}\u{1f3a8}\u{1f3a8}").is_err());
     }
 
     #[test]
@@ -288,6 +311,18 @@ mod tests {
         assert_eq!(fitted_size(100, 50, 200, 200, Fit::Contain), (200, 100));
         assert_eq!(fitted_size(100, 50, 200, 200, Fit::Cover), (400, 200));
         assert_eq!(fitted_size(100, 50, 200, 200, Fit::Stretch), (200, 200));
+    }
+
+    #[test]
+    fn bilinear_does_not_bleed_transparent_colour() {
+        let mut img = Image::new(2, 1);
+        img.pixels[0..4].copy_from_slice(&[255, 0, 0, 255]);
+        img.pixels[4..8].copy_from_slice(&[0, 0, 255, 0]);
+        let mid = sample_bilinear(&img, 0.5, 0.0);
+        // Premultiplied sampling keeps the opaque red and halves alpha.
+        assert!(mid[0] > 250, "{mid:?}");
+        assert!(mid[2] < 5, "{mid:?}");
+        assert!((mid[3] as i32 - 128).abs() <= 2, "{mid:?}");
     }
 
     #[test]

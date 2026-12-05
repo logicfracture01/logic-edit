@@ -193,6 +193,9 @@ pub fn parse_size(s: &str) -> Result<u64> {
     if s.is_empty() {
         return Err(LogicError::invalid("empty size value"));
     }
+    if !s.is_ascii() {
+        return Err(LogicError::invalid(format!("bad size \"{}\"", s)));
+    }
     let lower = s.to_ascii_lowercase();
     let (num, mult) = match lower.chars().last().unwrap() {
         'k' => (&lower[..lower.len() - 1], 1024u64),
@@ -253,5 +256,7 @@ mod tests {
         assert_eq!(parse_size("512M").unwrap(), 512 * 1024 * 1024);
         assert_eq!(parse_size("1.5g").unwrap(), 1610612736);
         assert!(parse_size("0").is_err());
+        assert!(parse_size("12é").is_err());
+        assert!(parse_size("½G").is_err());
     }
 }
