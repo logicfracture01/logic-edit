@@ -31,9 +31,6 @@ Prebuilt Android aarch64 binaries are under
 [releases](https://github.com/logicfracture01/logic-edit/releases) (latest
 `v0.0.2`, with a `.sha256`).
 
-```sh
-```
-
 Install on your `PATH` if you like:
 
 ```sh
