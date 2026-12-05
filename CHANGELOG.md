@@ -36,6 +36,29 @@
   reading the whole file, so a frame truncated by a crash is re-rendered.
 - `render --time` with a non-finite value returns `E_INVALID` instead of
   drawing the background.
+- Decoders reject empty or absurd canvases (more than 100 MP) before
+  allocating, with checked stride/size math; a malformed PNG/BMP/PNM/GIF/AVI
+  header can no longer request an unbounded allocation.
+- The frame cache key carries a fingerprint of timeline, transitions,
+  background, size, fps, range start and fit, and sequence output writes a
+  sidecar stamp. Frames from a different edit are never adopted as if they
+  belonged to this render.
+- Checkpoint names and job ids are validated before touching the filesystem,
+  so `..` or path separators cannot escape `.logic-edit/`.
+- JSON strings decode one UTF-8 character at a time (long strings are linear
+  instead of O(n^2)); an invalid low surrogate is rejected instead of being
+  wrapped into a bogus scalar.
+- A negative AVI `strf` height (top-down rows) survives the `avih` fallback, so
+  top-down uncompressed AVI imports upright.
+- `trim` re-normalizes transitions, so shrinking a clip cannot leave an
+  over-long transition that makes `save` fail.
+- A failed frame preparation no longer leaves a truncated AVI at the output
+  path; the target is created only after the frames are ready.
+- WAV and AVI audio honour `--range` via a range-aware mixer, which also avoids
+  mixing an hour of audio to cut five seconds.
+- `jobs resume` and `--force` reuse intact frames from the fingerprint-matched
+  cache instead of re-rendering them; the journal marks every finished step and
+  fails the remaining steps on error, never leaving one stuck in `running`.
 
 ## 0.0.2 — 2026-12-05
 

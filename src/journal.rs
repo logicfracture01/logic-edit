@@ -73,8 +73,18 @@ impl Journal {
         fs::create_dir_all(&self.dir).map_err(|e| LogicError::io(format!("jobs dir: {}", e)))
     }
 
-    fn path(&self, id: &str) -> PathBuf {
-        self.dir.join(format!("{}.json", id))
+    fn path(&self, id: &str) -> Result<PathBuf> {
+        // Job ids come from the CLI for show/resume/delete. Reject separators
+        // and dots so an id can never address a file outside the jobs dir.
+        if id.is_empty()
+            || id.len() > 128
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(LogicError::invalid(format!("invalid job id \"{}\"", id)));
+        }
+        Ok(self.dir.join(format!("{}.json", id)))
     }
 
     /// Create a job with an ordered list of step names.
@@ -105,7 +115,7 @@ impl Journal {
     }
 
     pub fn load(&self, id: &str) -> Result<Json> {
-        let path = self.path(id);
+        let path = self.path(id)?;
         let raw = fs::read_to_string(&path)
             .map_err(|e| LogicError::not_found(format!("no job \"{}\": {}", id, e)))?;
         let job = json::parse(&raw)
@@ -119,7 +129,7 @@ impl Journal {
             return Err(LogicError::invalid("job has no id"));
         }
         self.ensure()?;
-        let path = self.path(id);
+        let path = self.path(id)?;
         let tmp = path.with_extension("json.tmp");
         fs::write(&tmp, job.pretty()).map_err(|e| LogicError::io(format!("job write: {}", e)))?;
         fs::rename(&tmp, &path).map_err(|e| LogicError::io(format!("job commit: {}", e)))?;
@@ -275,8 +285,32 @@ impl Journal {
         Ok(job)
     }
 
+    /// Fail a job and every step that had not finished. Used when a render
+    /// exits with an error, so no step is left stuck in `running`.
+    pub fn abort(&self, id: &str, error: &str) -> Result<Json> {
+        let mut job = self.load(id)?;
+        if let Some(steps) = job.get_mut("steps").and_then(|v| v.as_arr_mut()) {
+            for step in steps.iter_mut() {
+                let st = step.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                if st == Status::Pending.as_str() || st == Status::Running.as_str() {
+                    step.set("status", Json::str(Status::Failed.as_str()));
+                    step.set("finished", Json::str(iso_now()));
+                    step.set("error", Json::str(error));
+                }
+            }
+        }
+        let now = iso_now();
+        job.set("status", Json::str(Status::Failed.as_str()));
+        job.set("updated", Json::str(now.clone()));
+        job.set("finished", Json::str(now));
+        job.set("error", Json::str(error));
+        self.write(&job)?;
+        Ok(job)
+    }
+
     pub fn delete(&self, id: &str) -> Result<()> {
-        fs::remove_file(self.path(id))
+        let path = self.path(id)?;
+        fs::remove_file(path)
             .map_err(|e| LogicError::not_found(format!("no job \"{}\": {}", id, e)))
     }
 
@@ -549,6 +583,36 @@ mod tests {
         let steps = out.get("steps").unwrap().as_arr().unwrap();
         assert_eq!(steps[0].get("status").unwrap().as_str(), Some("done"));
         assert_eq!(steps[1].get("status").unwrap().as_str(), Some("failed"));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rejects_ids_that_escape_the_jobs_dir() {
+        let dir = tempdir();
+        let j = Journal::new(&dir);
+        assert!(j.load("../evil").is_err());
+        assert!(j.delete("../../etc/passwd").is_err());
+        assert!(j.load("").is_err());
+        let job = j.create("render", Json::obj(), &["a"]).unwrap();
+        let id = job.get("id").unwrap().as_str().unwrap().to_string();
+        assert!(j.load(&id).is_ok(), "valid id must still load");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn abort_fails_unfinished_steps_and_clears_running() {
+        let dir = tempdir();
+        let j = Journal::new(&dir);
+        let job = j.create("render", Json::obj(), &["a", "b"]).unwrap();
+        let id = job.get("id").unwrap().as_str().unwrap().to_string();
+        j.start(&id).unwrap();
+        j.mark_step(&id, 0, Status::Running, None, None).unwrap();
+        let out = j.abort(&id, "boom").unwrap();
+        assert_eq!(out.get("status").unwrap().as_str(), Some("failed"));
+        let steps = out.get("steps").unwrap().as_arr().unwrap();
+        assert_eq!(steps[0].get("status").unwrap().as_str(), Some("failed"));
+        assert_eq!(steps[1].get("status").unwrap().as_str(), Some("failed"));
+        assert_eq!(steps[0].get("error").unwrap().as_str(), Some("boom"));
         fs::remove_dir_all(&dir).ok();
     }
 

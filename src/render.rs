@@ -214,7 +214,7 @@ pub fn render(project: &Project, opts: &RenderOptions, limits: &LimitPlan, progr
         Format::Gif => render_gif(
             project, &sched, opts, width, height, fps, from, to, progress, limits.workers,
         ),
-        Format::Wav => render_wav(project, opts),
+        Format::Wav => render_wav(project, opts, from, to),
         Format::Sequence => render_sequence(
             project, &sched, opts, width, height, fps, from, to, progress, limits.workers,
         ),
@@ -223,11 +223,15 @@ pub fn render(project: &Project, opts: &RenderOptions, limits: &LimitPlan, progr
     let seconds = round(started.elapsed().as_secs_f64());
     match result {
         Ok((frames, format_name)) => {
-            journal.mark_step(&job_id, 0, Status::Done, Some(&out_path.to_string_lossy()), None)?;
-            if steps.len() > 2 {
-                journal.mark_step(&job_id, 1, Status::Done, None, None)?;
+            // Steps are ["frames", "encode", "finish"] for encoded formats and
+            // ["<produce>", "finish"] otherwise. Only the step that actually
+            // writes the target gets the output path.
+            let producer = if steps.len() == 3 { 1 } else { 0 };
+            let out_text = out_path.to_string_lossy().to_string();
+            for (i, _) in steps.iter().enumerate() {
+                let output = if i == producer { Some(out_text.as_str()) } else { None };
+                journal.mark_step(&job_id, i, Status::Done, output, None)?;
             }
-            journal.mark_step(&job_id, steps.len() - 1, Status::Done, None, None)?;
             let mut summary = Json::obj();
             summary.set("frames", Json::Int(frames as i64));
             summary.set("seconds", Json::num(seconds));
@@ -244,8 +248,7 @@ pub fn render(project: &Project, opts: &RenderOptions, limits: &LimitPlan, progr
             })
         }
         Err(e) => {
-            let _ = journal.mark_step(&job_id, 0, Status::Failed, None, Some(&e.message));
-            let _ = journal.finish(&job_id, Status::Failed, None, Some(&e.message));
+            let _ = journal.abort(&job_id, &e.message);
             Err(e)
         }
     }
@@ -851,6 +854,7 @@ fn prepare_frames(
         frames,
         progress,
         workers,
+        true,
         |i| dir.join(format!("{:06}.png", i + 1)),
     )
 }
@@ -892,6 +896,7 @@ fn prepare_jpeg_frames(
         frames,
         progress,
         workers,
+        true,
         |i| dir.join(format!("{:06}.jpg", i + 1)),
         jpeg_intact,
         |img| media::jpeg_encode::encode(img, 85),
@@ -936,13 +941,14 @@ fn render_frames<F>(
     frames: u32,
     progress: bool,
     workers: usize,
+    reuse: bool,
     dest: F,
 ) -> Result<Vec<PathBuf>>
 where
     F: Fn(u32) -> PathBuf + Sync,
 {
     render_encoded_frames(
-        project, sched, opts, width, height, fps, from, frames, progress, workers, dest,
+        project, sched, opts, width, height, fps, from, frames, progress, workers, reuse, dest,
         frame_intact,
         png::encode,
     )
@@ -960,6 +966,7 @@ fn render_encoded_frames<F, I, E>(
     frames: u32,
     progress: bool,
     workers: usize,
+    reuse: bool,
     dest: F,
     intact: I,
     encode: E,
@@ -996,7 +1003,9 @@ where
                 let mut cache = Cache::with_images((*shared).clone());
                 for i in lo..hi {
                     let path = &paths[i];
-                    let ok = if !opts.overwrite && intact(path) {
+                    // The cache key already encodes the timeline/range/fit, so
+                    // intact frames are valid even with --force or on resume.
+                    let ok = if reuse && intact(path) {
                         true
                     } else {
                         let result = (|| -> Result<()> {
@@ -1044,8 +1053,8 @@ fn clear_cache(paths: &[PathBuf]) {
     }
 }
 
-fn render_wav(project: &Project, opts: &RenderOptions) -> Result<(u64, String)> {
-    let audio = crate::audio::mix(project, crate::audio::DEFAULT_RATE, 2)?;
+fn render_wav(project: &Project, opts: &RenderOptions, from: f64, to: f64) -> Result<(u64, String)> {
+    let audio = crate::audio::mix_range(project, crate::audio::DEFAULT_RATE, 2, from, to)?;
     let data = crate::media::wav::encode(&audio);
     let out = project.resolve(&opts.out);
     write_atomic(&out, &data)?;
@@ -1245,21 +1254,18 @@ fn avi_audio(
         return Ok(None);
     }
     let rate = crate::audio::DEFAULT_RATE;
-    let mixed = crate::audio::mix(project, rate, 2)?;
+    let mixed = crate::audio::mix_range(project, rate, 2, from, to)?;
     let want_frames = ((video_frames as f64 / fps) * rate as f64).round() as usize;
-    let start = (from * rate as f64).round() as usize;
     let mut samples = Vec::with_capacity(want_frames * 2);
     for i in 0..want_frames {
-        let src = start + i;
         for c in 0..2 {
-            samples.push(if src < mixed.frames() {
-                mixed.sample(src, c)
+            samples.push(if i < mixed.frames() {
+                mixed.sample(i, c)
             } else {
                 0.0
             });
         }
     }
-    let _ = to;
     Ok(Some(crate::media::wav::Audio {
         sample_rate: rate,
         channels: 2,
@@ -1303,12 +1309,8 @@ fn render_sequence(
     let mut record = Json::obj();
     record.set("fingerprint", Json::str(fingerprint));
     write_atomic(&stamp, record.stringify().as_bytes())?;
-    let mut local = opts.clone();
-    if !same {
-        local.overwrite = true;
-    }
     let paths = render_frames(
-        project, sched, &local, width, height, fps, from, frames, progress, workers,
+        project, sched, opts, width, height, fps, from, frames, progress, workers, same,
         |i| frame_path(&pattern, i + 1),
     )?;
     Ok((paths.len() as u64, "sequence".to_string()))
@@ -1674,6 +1676,29 @@ mod tests {
         let text = String::from_utf8_lossy(&data);
         assert!(text.contains("auds"));
         assert!(text.contains("01wb"));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn wav_render_honours_the_range() {
+        let dir = tempdir();
+        let mut p = still_project(&dir);
+        let tone = crate::media::wav::Audio {
+            sample_rate: 48000,
+            channels: 2,
+            samples: vec![0.2; 48000 * 2],
+        };
+        fs::write(dir.join("tone.wav"), crate::media::wav::encode(&tone)).unwrap();
+        crate::audio::add_overlay(&mut p, "tone.wav", 0.0, 0.0, None, 1.0, 0.0, 2).unwrap();
+        let mut opts = RenderOptions::from_flags("cut.wav");
+        opts.from = 0.25;
+        opts.to = 0.75;
+        let r = render(&p, &opts, &plan(), false).unwrap();
+        assert_eq!(r.format, "wav");
+        assert_eq!(r.frames, 24000, "0.5 s at 48 kHz");
+        let data = fs::read(dir.join("cut.wav")).unwrap();
+        let back = crate::media::wav::decode(&data).unwrap();
+        assert_eq!(back.frames(), 24000);
         fs::remove_dir_all(&dir).ok();
     }
 

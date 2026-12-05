@@ -49,6 +49,12 @@ pub fn overlays(project: &Project) -> Vec<AudioOverlay> {
 
 /// Mix every overlay into a stereo (or mono) master at `rate`.
 pub fn mix(project: &Project, rate: u32, channels: u16) -> Result<Audio> {
+    mix_range(project, rate, channels, 0.0, project.duration())
+}
+
+/// Mix only the project time range `[from, to)`. The returned audio starts at
+/// `from`, so a 5 s cut of an hour-long timeline allocates 5 s, not an hour.
+pub fn mix_range(project: &Project, rate: u32, channels: u16, from: f64, to: f64) -> Result<Audio> {
     if rate < 8000 || rate > 192_000 {
         return Err(LogicError::invalid("audio sample rate must be 8000..192000"));
     }
@@ -56,7 +62,12 @@ pub fn mix(project: &Project, rate: u32, channels: u16) -> Result<Audio> {
         return Err(LogicError::invalid("audio channels must be 1 or 2"));
     }
     let duration = project.duration();
-    let total = (duration * rate as f64).ceil() as usize;
+    let from = if from.is_finite() { from.max(0.0) } else { 0.0 };
+    let to = if to.is_finite() { to.max(from) } else { duration };
+    let from = from.min(duration);
+    let to = to.min(duration);
+    let range_start = (from * rate as f64).round() as usize;
+    let total = (((to - from) * rate as f64).ceil() as usize).max(0);
     let mut master = vec![0f32; total * channels as usize];
     for ov in overlays(project) {
         if ov.mute || ov.volume == 0.0 {
@@ -91,9 +102,15 @@ pub fn mix(project: &Project, rate: u32, channels: u16) -> Result<Audio> {
         let (lg, rg) = pan_gains(ov.pan);
         let fade_in = ov.fade_in.min(length);
         let fade_out = ov.fade_out.min(length);
-        for i in 0..frames {
+        // Start at the first overlay sample inside the requested range.
+        let first = range_start.saturating_sub(start_frame);
+        if first >= frames {
+            continue;
+        }
+        for i in first..frames {
             let dst = start_frame + i;
-            if dst >= total {
+            let rel = dst - range_start;
+            if rel >= total {
                 break;
             }
             let sf = src_start + i;
@@ -119,7 +136,7 @@ pub fn mix(project: &Project, rate: u32, channels: u16) -> Result<Audio> {
                 } else {
                     ov.volume * rg * env
                 };
-                let idx = dst * channels as usize + c;
+                let idx = rel * channels as usize + c;
                 master[idx] += src.sample(sf, c.min(src.channels.saturating_sub(1) as usize)) * gain as f32;
             }
         }
@@ -273,6 +290,38 @@ mod tests {
         assert!(rms(1000) < 1e-4, "expected silence before the overlay");
         assert!(rms(30000) > 0.1, "expected signal inside the overlay");
         assert!(rms(80000) < 1e-4, "expected silence after the overlay");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn mix_range_allocates_and_clips_only_the_range() {
+        let dir = tempdir();
+        let mut p = Project::create(&dir, None, None, None, None).unwrap();
+        p.add_clip(make_clip(None, Some("color"), 4.0, "#000000").unwrap(), None)
+            .unwrap();
+        let flat = Audio {
+            sample_rate: 48000,
+            channels: 2,
+            samples: vec![0.25; 48000 * 2 * 4],
+        };
+        fs::write(dir.join("a.wav"), wav::encode(&flat)).unwrap();
+        add_overlay(&mut p, "a.wav", 0.0, 0.0, None, 1.0, 0.0, 2).unwrap();
+        let ranged = mix_range(&p, 48000, 2, 1.0, 2.0).unwrap();
+        assert_eq!(ranged.frames(), 48000);
+        assert!((ranged.sample(0, 0) - 0.25).abs() < 1e-6);
+        assert!((ranged.sample(47999, 1) - 0.25).abs() < 1e-6);
+        // A range before a late overlay stays silent but still has the right size.
+        {
+            let list = p
+                .data
+                .get_mut("audioOverlays")
+                .and_then(|v| v.as_arr_mut())
+                .unwrap();
+            list[0].set("start", Json::num(3.0));
+        }
+        let silent = mix_range(&p, 48000, 2, 0.0, 1.0).unwrap();
+        assert_eq!(silent.frames(), 48000);
+        assert!(silent.samples.iter().all(|v| *v == 0.0));
         fs::remove_dir_all(&dir).ok();
     }
 
