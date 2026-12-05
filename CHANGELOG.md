@@ -4,6 +4,10 @@
 
 - Native baseline JPEG encoder (4:4:4, quality 90) and `.jpg`/`.jpeg` still
   output. No external codec is used.
+- Native clip grade (`grade <clip>`): brightness, contrast, saturation,
+  gamma, hue, temperature, tint, shadows and highlights, applied before
+  opacity. `grade.curves` and `cdl` fail with `E_INVALID` rather than being
+  ignored.
 - Native transitions: `transition <clip> [duration] --type <name>` overlaps the
   following clip. Types: fade/crossfade/dissolve, fadeblack/fadewhite,
   wipe*, slide*, circleopen/circleclose, zoomin. Overlaps shorten timeline

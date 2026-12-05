@@ -31,7 +31,7 @@ guessing or a corrupt output file is a bug.
 | Multi-track video | no | partial | yes | single video track + audio overlays |
 | Nested sequences / compound clips | no | no | yes | — |
 | Transitions (crossfade, wipe) | yes | yes | yes | 16 native types; no ffmpeg xfade |
-| Clip effects / filters | no | yes | yes | brightness, blur, LUT, … |
+| Clip effects / filters | partial | yes | yes | native grade: brightness/contrast/saturation/gamma/hue/temp/tint; curves/CDL rejected |
 | Text / titles | no | partial | yes | — |
 | Masks / tracking / keying | no | no | yes | — |
 | Colour management / LUT pipeline | no | no | yes | — |

@@ -410,6 +410,15 @@ impl Project {
         Ok(at)
     }
 
+    pub fn clip_mut(&mut self, id: &str) -> Result<&mut Json> {
+        let at = self
+            .timeline()
+            .iter()
+            .position(|c| c.get("id").and_then(|v| v.as_str()) == Some(id))
+            .ok_or_else(|| LogicError::not_found(format!("no clip with id \"{}\"", id)))?;
+        Ok(&mut self.timeline_mut()[at])
+    }
+
     pub fn find_clip(&self, id: &str) -> Option<(usize, &Json)> {
         self.timeline()
             .iter()

@@ -356,7 +356,9 @@ fn composite_frame(
 
     let mut layer: Option<Image> = None;
     for (k, (index, local)) in active.iter().enumerate() {
-        let current = render_clip(project, &clips[*index], *local, width, height, fit, cache)?;
+        let mut current =
+            render_clip(project, &clips[*index], *local, width, height, fit, cache)?;
+        crate::grade::apply_clip(&mut current, &clips[*index])?;
         let Some(previous) = layer.take() else {
             layer = Some(current);
             continue;
@@ -1077,6 +1079,28 @@ mod tests {
         let r = render(&p, &opts, &plan(), false).unwrap();
         assert_eq!(r.format, "avi");
         assert!(fs::metadata(dir.join("clip.avi")).unwrap().len() > 100);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn renders_clip_grade() {
+        let dir = tempdir();
+        let mut p = Project::create(&dir, Some("r"), Some(4.0), Some(4.0), Some(10.0)).unwrap();
+        let clip = p
+            .add_clip(make_clip(None, Some("color"), 1.0, "#ff0000").unwrap(), None)
+            .unwrap();
+        let id = clip.get("id").and_then(|v| v.as_str()).unwrap();
+        let mut grade = Json::obj();
+        grade.set("saturation", Json::num(0.0));
+        p.clip_mut(id).unwrap().set("grade", grade);
+        p.save().unwrap();
+        let mut opts = RenderOptions::from_flags("g.png");
+        opts.time = 0.5;
+        render(&p, &opts, &plan(), false).unwrap();
+        let img = png::decode(&fs::read(dir.join("g.png")).unwrap()).unwrap();
+        let px = img.pixel(1, 1);
+        assert_eq!(px[0], px[1]);
+        assert_eq!(px[1], px[2]);
         fs::remove_dir_all(&dir).ok();
     }
 

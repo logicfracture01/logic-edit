@@ -29,6 +29,9 @@ PROJECT
   marker add <t> [--name] | marker list
   transition [list] | <clip> [duration] [--type fade|wipeleft|slideleft|...]
   transition <clip> --off | transition --clear
+  grade <clip> [--brightness -1..1] [--contrast N] [--saturation N]
+                [--gamma N] [--hue DEG] [--temperature -100..100] [--tint -100..100]
+                [--shadows N] [--highlights N] [--off]
   undo | redo | history
   audio add <file>|list|rm <n>|volume <n> --volume <v>|pan <n> --pan <p>
   checkpoint <name> | checkpoints | restore <name>
@@ -454,6 +457,7 @@ pub fn run(args: &[String]) -> Result<Option<Json>> {
         }
         "marker" => marker_cmd(&f, &rest),
         "transition" => transition_cmd(&f, &rest),
+        "grade" => grade_cmd(&f, &rest),
         "audio" => audio_cmd(&f, &rest),
         "doctor" => {
             let opts = limit_options(&f)?;
@@ -731,6 +735,86 @@ fn transition_cmd(f: &Flags, rest: &[String]) -> Result<Option<Json>> {
         entry.get("duration").cloned().unwrap_or(Json::Null),
     );
     out.set("total", Json::Int(p.transitions().len() as i64));
+    Ok(Some(out))
+}
+
+fn grade_cmd(f: &Flags, rest: &[String]) -> Result<Option<Json>> {
+    let mut allowed = vec!["off"];
+    allowed.extend_from_slice(crate::grade::KEYS);
+    f.rejects_unknown(&allowed)?;
+    let Some(key) = rest.first() else {
+        return Err(LogicError::usage(
+            "grade needs a clip id or 1-based index",
+        ));
+    };
+    let mut p = project_from_flags(f)?;
+    let id = resolve_clip_id(&p, key)
+        .ok_or_else(|| LogicError::not_found(format!("no clip with id \"{}\"", key)))?;
+    if f.has("off") {
+        p.snapshot()?;
+        let clip = p.clip_mut(&id)?;
+        clip.remove("grade");
+        p.save()?;
+        let mut out = Json::obj();
+        out.set("id", Json::str(id));
+        out.set("grade", Json::Null);
+        return Ok(Some(out));
+    }
+    let mut patch: Vec<String> = Vec::new();
+    for k in crate::grade::KEYS {
+        if f.value(k).is_some() {
+            patch.push(k.to_string());
+        }
+    }
+    if patch.is_empty() {
+        let (index, clip) = p.find_clip(&id).expect("resolved clip");
+        let mut out = Json::obj();
+        out.set("clip", Json::Int(index as i64 + 1));
+        out.set("id", Json::str(id));
+        out.set(
+            "grade",
+            clip.get("grade").cloned().unwrap_or(Json::Null),
+        );
+        return Ok(Some(out));
+    }
+    p.snapshot()?;
+    let clip = p.clip_mut(&id)?;
+    let mut grade = match clip.get("grade") {
+        Some(g) if g.as_obj().is_some() => g.clone(),
+        _ => Json::obj(),
+    };
+    for k in &patch {
+        let mut v = f
+            .value(k)
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|n| n.is_finite())
+            .ok_or_else(|| LogicError::usage(format!("--{} needs a number", k)))?;
+        v = match k.as_str() {
+            "brightness" | "shadows" | "highlights" => v.clamp(-1.0, 1.0),
+            "contrast" | "saturation" => {
+                if v < 0.0 {
+                    return Err(LogicError::invalid(format!("--{} must be >= 0", k)));
+                }
+                v
+            }
+            "gamma" => {
+                if v <= 0.0 {
+                    return Err(LogicError::invalid("--gamma must be > 0"));
+                }
+                v
+            }
+            "temperature" | "tint" => v.clamp(-100.0, 100.0),
+            _ => v,
+        };
+        grade.set(k, Json::num(v));
+    }
+    clip.set("grade", grade);
+    p.save()?;
+    let (index, clip) = p.find_clip(&id).expect("saved clip");
+    let mut out = Json::obj();
+    out.set("clip", Json::Int(index as i64 + 1));
+    out.set("id", Json::str(id));
+    out.set("grade", clip.get("grade").cloned().unwrap_or(Json::Null));
     Ok(Some(out))
 }
 

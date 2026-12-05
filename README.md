@@ -96,6 +96,7 @@ exit non-zero, so scripts never have to parse prose.
 | `marker add <t> --name <s>`, `marker list` | Timeline markers. |
 | `transition <clip> [duration] [--type <name>]` | Overlap the next clip with a native blend. |
 | `transition <clip> --off`, `transition --clear` | Remove one/all transitions. |
+| `grade <clip> [--brightness …] [--off]` | Native colour grade on one clip. |
 
 `<t>` accepts seconds (`2.5`), `mm:ss` (`1:30`) or `hh:mm:ss.mmm`.
 `<clip>` is a clip id or a 1-based index.
@@ -124,6 +125,24 @@ Supported types (anything else is `E_INVALID`, never a silent cut):
 `wipeleft`/`wipeup` reveal it from the right/bottom. `slideright`/`slideup`
 slide the incoming clip in from the left/bottom. `zoomin` fades the incoming
 clip in while shrinking it from 125% to 100%.
+
+### Grading
+
+`grade` stores a numeric `grade` object on the clip and applies it after the
+layer is scaled, before opacity/blending. `1` is neutral for contrast,
+saturation and gamma; `brightness` is additive in `-1..1`; `hue` is degrees;
+`temperature`/`tint` are `-100..100`.
+
+```sh
+logic-edit grade 1 --brightness 0.05 --contrast 1.15 --saturation 1.2
+logic-edit grade 1 --temperature 12 --tint -4 --shadows 0.1
+logic-edit grade 1 --off
+logic-edit grade 1                 # show the current grade
+```
+
+`shadows`/`highlights` use an approximate native lift/gain. `grade.curves` and
+clip `cdl` are ffmpeg expression syntax and fail rendering with `E_INVALID`
+instead of being ignored.
 
 ### Audio
 

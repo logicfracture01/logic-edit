@@ -114,6 +114,9 @@ logic-edit check
 | `transition 1 --off` | `{transitions,types,removed}` |
 | `transition` / `transition list` | `{transitions,types}` |
 | `transition --clear` | `{transitions:[],types}` |
+| `grade 1 --saturation 0` | `{clip,id,grade}`; see `grade --help`-style flags |
+| `grade 1 --off` | `{id,grade:null}` |
+| `grade 1` | `{clip,id,grade}` read-only |
 
 Time syntax: `2.5`, `1:30`, `00:01:02.500`.
 
@@ -338,6 +341,11 @@ that overlap. Supported types: `fade`, `crossfade`, `dissolve`, `fadeblack`,
 `circleclose`, `zoomin`. Any other type fails rendering with `E_INVALID`, so an
 old JS project never renders as a silent hard cut.
 
+`grade` is a clip object: `{"brightness":0.1,"contrast":1.15,"saturation":1.2,
+"gamma":1.0,"hue":0,"temperature":0,"tint":0,"shadows":0,"highlights":0}`.
+It is applied to the finished layer before opacity. `curves` and `cdl` are
+rejected at render time with `E_INVALID` because they carry ffmpeg expressions.
+
 ## 7. Recipes
 
 ### Photo slideshow with music
@@ -394,6 +402,7 @@ logic-edit jobs resume "$ID"
 | Animations with H.264/VP9 | not yet | `E_FORMAT`; use `.apng`/`.gif`/`.avi` |
 | Video decode (mp4/mov/mkv/webm) | not yet | `E_MEDIA`; transcode externally first |
 | Transitions | native blend (`transition`) | 16 types; see `transition list` |
+| Clip grade | native (`grade`) | brightness/contrast/saturation/gamma/hue/temp/tint/shadows/highlights; curves/CDL rejected |
 | Text/titles | not yet | `E_INVALID`; burn text outside the editor for now |
 
 Error codes: `E_USAGE` (2), `E_INVALID`, `E_NOT_FOUND`, `E_CONFLICT`, `E_IO`,

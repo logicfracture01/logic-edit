@@ -3,6 +3,7 @@
 mod audio;
 mod cli;
 mod journal;
+mod grade;
 mod json;
 mod limits;
 mod media;
