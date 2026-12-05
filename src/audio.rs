@@ -17,6 +17,8 @@ pub struct AudioOverlay {
     pub duration: Option<f64>,
     pub volume: f64,
     pub pan: f64,
+    pub fade_in: f64,
+    pub fade_out: f64,
     pub mute: bool,
 }
 
@@ -37,6 +39,8 @@ pub fn overlays(project: &Project) -> Vec<AudioOverlay> {
             duration: ov.get("duration").and_then(|v| v.as_f64()),
             volume: ov.get("volume").and_then(|v| v.as_f64()).unwrap_or(1.0),
             pan: ov.get("pan").and_then(|v| v.as_f64()).unwrap_or(0.0).clamp(-1.0, 1.0),
+            fade_in: ov.get("fadeIn").and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0),
+            fade_out: ov.get("fadeOut").and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0),
             mute: ov.get("mute").and_then(|v| v.as_bool()).unwrap_or(false),
         });
     }
@@ -85,6 +89,8 @@ pub fn mix(project: &Project, rate: u32, channels: u16) -> Result<Audio> {
         let frames = (length * rate as f64).round() as usize;
         let src_start = (in_point * rate as f64).round() as usize;
         let (lg, rg) = pan_gains(ov.pan);
+        let fade_in = ov.fade_in.min(length);
+        let fade_out = ov.fade_out.min(length);
         for i in 0..frames {
             let dst = start_frame + i;
             if dst >= total {
@@ -94,13 +100,24 @@ pub fn mix(project: &Project, rate: u32, channels: u16) -> Result<Audio> {
             if sf >= src.frames() {
                 break;
             }
+            let t = i as f64 / rate as f64;
+            let mut env = 1.0;
+            if fade_in > 0.0 && t < fade_in {
+                env *= t / fade_in;
+            }
+            if fade_out > 0.0 {
+                let left = length - t;
+                if left < fade_out {
+                    env *= (left / fade_out).clamp(0.0, 1.0);
+                }
+            }
             for c in 0..channels as usize {
                 let gain = if channels == 1 {
-                    ov.volume
+                    ov.volume * env
                 } else if c == 0 {
-                    ov.volume * lg
+                    ov.volume * lg * env
                 } else {
-                    ov.volume * rg
+                    ov.volume * rg * env
                 };
                 let idx = dst * channels as usize + c;
                 master[idx] += src.sample(sf, c.min(src.channels.saturating_sub(1) as usize)) * gain as f32;
@@ -256,6 +273,36 @@ mod tests {
         assert!(rms(1000) < 1e-4, "expected silence before the overlay");
         assert!(rms(30000) > 0.1, "expected signal inside the overlay");
         assert!(rms(80000) < 1e-4, "expected silence after the overlay");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn linear_fade_in_and_out() {
+        let dir = tempdir();
+        let mut p = Project::create(&dir, None, None, None, None).unwrap();
+        p.add_clip(make_clip(None, Some("color"), 3.0, "#000000").unwrap(), None)
+            .unwrap();
+        let flat = Audio {
+            sample_rate: 48000,
+            channels: 1,
+            samples: vec![0.5; 48000 * 2],
+        };
+        fs::write(dir.join("a.wav"), wav::encode(&flat)).unwrap();
+        add_overlay(&mut p, "a.wav", 0.0, 0.0, None, 1.0, 0.0, 2).unwrap();
+        {
+            let list = p
+                .data
+                .get_mut("audioOverlays")
+                .and_then(|v| v.as_arr_mut())
+                .unwrap();
+            list[0].set("fadeIn", Json::num(1.0));
+            list[0].set("fadeOut", Json::num(1.0));
+        }
+        let mixed = mix(&p, 48000, 2).unwrap();
+        let at = |t: f64| mixed.sample((t * 48000.0) as usize, 0);
+        assert!((at(0.5) - 0.25).abs() < 0.02, "{}", at(0.5));
+        assert!((at(1.0) - 0.5).abs() < 0.02, "{}", at(1.0));
+        assert!((at(1.5) - 0.25).abs() < 0.02, "{}", at(1.5));
         fs::remove_dir_all(&dir).ok();
     }
 

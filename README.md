@@ -156,12 +156,15 @@ logic-edit audio list
 logic-edit audio rm 2
 logic-edit audio volume 1 --volume 0.5
 logic-edit audio pan 1 --pan 0.5
+logic-edit audio fade 1 --in 1.5 --out 2   # linear ramps, seconds
+logic-edit audio fade 1 --off
 ```
 
 Only WAV input is decoded today (PCM 8/16/24/32, float32/64,
 WAVE_FORMAT_EXTENSIBLE). Everything is resampled to 48 kHz stereo for mixing
-and written back as 16-bit PCM. A peak guard scales a mix down if summed tracks
-would clip.
+and written back as 16-bit PCM. Overlay fades are linear and measured in seconds
+from the overlay start/end; overlapping fades multiply. A peak guard scales a mix
+down if summed tracks would clip.
 
 ### Render
 

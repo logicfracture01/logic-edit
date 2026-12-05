@@ -74,7 +74,7 @@ guessing or a corrupt output file is a bug.
 | WAV beds, trim, volume, pan | yes | yes | yes | overlay mixer |
 | Per-clip audio from video | no | partial | yes | embedded AVI audio chunks are ignored |
 | Multiple audio tracks | yes | yes | yes | `track` field |
-| Fades / keyframed gain | no | yes | yes | constant gain only |
+| Fades / keyframed gain | partial | yes | yes | linear fadeIn/fadeOut; no gain keyframes |
 | EQ / compression / noise reduction | no | yes | yes | — |
 | Sample-accurate sync / timecode | partial | yes | yes | 48 kHz stereo mixes at frame boundaries |
 | Surround / 5.1 | no | no | yes | stereo only |

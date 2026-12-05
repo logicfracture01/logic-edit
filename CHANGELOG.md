@@ -4,6 +4,8 @@
 
 - Native baseline JPEG encoder (4:4:4, quality 90) and `.jpg`/`.jpeg` still
   output. No external codec is used.
+- Linear audio fades: `audio fade <n> --in <s> --out <s>` stores `fadeIn`/
+  `fadeOut` on an overlay; the mixer ramps gain and supports `--off`.
 - Keyframe easing: `transform.easing.<prop>` accepts `linear`, `smooth`
   (smoothstep) or `hold` (step). Unknown easing is rejected on load.
 - Native clip grade (`grade <clip>`): brightness, contrast, saturation,

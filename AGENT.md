@@ -132,6 +132,7 @@ logic-edit audio list
 logic-edit audio rm <n>          # 1-based
 logic-edit audio volume <n> --volume 0.5
 logic-edit audio pan <n> --pan 0.5
+logic-edit audio fade <n> --in 1.5 --out 2 [--off]
 ```
 
 `add` validates the file by decoding it. Only WAV is accepted today; errors are
@@ -322,7 +323,7 @@ logic-edit render --out frames --cpu 50 --threads 1 --nice 15 --affinity 0-3 --p
   "markers": [{"id":"m1","time":2,"name":"beat"}],
   "audioOverlays": [{
     "src": "music.wav", "start": 0, "in": 0, "duration": 12,
-    "volume": 0.8, "pan": 0, "track": 2, "label": "music.wav"
+    "volume": 0.8, "pan": 0, "fadeIn": 0, "fadeOut": 0, "track": 2, "label": "music.wav"
   }]
 }
 ```
@@ -398,6 +399,7 @@ logic-edit jobs resume "$ID"
 | PNG/BMP/PNM/JPEG stills | full decode; JPEG/PNG/BMP/PNM encode | — |
 | GIF stills/animations | full decode + encode | `E_MEDIA` names the failure |
 | WAV audio | full | `E_MEDIA` names the unsupported encoding |
+| Audio fades | linear `fadeIn`/`fadeOut` (`audio fade`) | seconds from overlay start/end |
 | APNG/GIF/AVI/WAV/sequence | full | — |
 | RGB/MJPEG AVI and GIF video clips | full decode | `E_MEDIA` names the codec |
 | MJPEG AVI encode | full (`--codec mjpeg`) | baseline 4:4:4 JPEG, quality 85 |

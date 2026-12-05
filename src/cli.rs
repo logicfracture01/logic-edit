@@ -4,7 +4,7 @@ use crate::journal::{self, Journal, Status};
 use crate::json::Json;
 use crate::limits::{self, LimitOptions};
 use crate::project::{self, clip_duration, make_clip, Project};
-use crate::util::{fmt_time, parse_time, LogicError, Result};
+use crate::util::{fmt_time, parse_time, round, LogicError, Result};
 use std::env;
 use std::path::{Path, PathBuf};
 
@@ -34,6 +34,7 @@ PROJECT
                 [--shadows N] [--highlights N] [--off]
   undo | redo | history
   audio add <file>|list|rm <n>|volume <n> --volume <v>|pan <n> --pan <p>
+  audio fade <n> --in <s> --out <s> [--off]
   checkpoint <name> | checkpoints | restore <name>
 
 RENDER
@@ -587,6 +588,52 @@ fn audio_cmd(f: &Flags, rest: &[String]) -> Result<Option<Json>> {
             let removed = remove_overlay(&mut p, n)?;
             p.save()?;
             Ok(Some(removed))
+        }
+        "fade" => {
+            f.rejects_unknown(&["in", "out", "off"])?;
+            let n = rest
+                .get(1)
+                .and_then(|v| v.parse::<usize>().ok())
+                .ok_or_else(|| LogicError::usage("audio fade needs a track number (1-based)"))?;
+            if !f.has("off") && f.value("in").is_none() && f.value("out").is_none() {
+                return Err(LogicError::usage("audio fade needs --in <s> and/or --out <s>"));
+            }
+            let fade_in = f.value("in").map(parse_time).transpose()?;
+            let fade_out = f.value("out").map(parse_time).transpose()?;
+            for (flag, v) in [("in", fade_in), ("out", fade_out)] {
+                if let Some(v) = v {
+                    if v < 0.0 || !v.is_finite() {
+                        return Err(LogicError::invalid(format!(
+                            "audio fade --{} must be >= 0",
+                            flag
+                        )));
+                    }
+                }
+            }
+            p.snapshot()?;
+            let list = p
+                .data
+                .get_mut("audioOverlays")
+                .and_then(|v| v.as_arr_mut())
+                .ok_or_else(|| LogicError::not_found("no audio tracks"))?;
+            if n == 0 || n > list.len() {
+                return Err(LogicError::not_found(format!("no audio track #{}", n)));
+            }
+            let ov = &mut list[n - 1];
+            if f.has("off") {
+                ov.remove("fadeIn");
+                ov.remove("fadeOut");
+            } else {
+                if let Some(v) = fade_in {
+                    ov.set("fadeIn", Json::num(round(v)));
+                }
+                if let Some(v) = fade_out {
+                    ov.set("fadeOut", Json::num(round(v)));
+                }
+            }
+            let out = ov.clone();
+            p.save()?;
+            Ok(Some(out))
         }
         "volume" | "pan" => {
             let n = rest
