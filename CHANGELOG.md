@@ -83,6 +83,8 @@
   each worker keeps the last decoded video frame. A low-fps source on a
   high-fps timeline (or a held frame) no longer copies or re-decodes the same
   picture for every output frame.
+- IEEE-float WAV decoding replaces NaN/Inf samples with silence, so one bad
+  source sample cannot poison the whole mix or the encoded output.
 
 ## 0.0.2 — 2026-12-05
 

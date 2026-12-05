@@ -138,7 +138,9 @@ pub fn decode(data: &[u8]) -> Result<Audio> {
                     ))
                 }
             };
-            samples.push(v.clamp(-1.0, 1.0));
+            // A malformed float stream can carry NaN/Inf; a non-finite sample
+            // must not poison the mix, so treat it as silence.
+            samples.push(if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 });
         }
     }
     Ok(Audio {
@@ -225,6 +227,33 @@ mod tests {
             channels,
             samples,
         }
+    }
+
+    #[test]
+    fn float_samples_are_finite() {
+        // Minimal IEEE-float mono WAV with NaN, +Inf, -Inf and 0.5.
+        let mut data = Vec::new();
+        data.extend_from_slice(b"RIFF");
+        let payload_len = 4 * 4usize;
+        data.extend_from_slice(&((36 + payload_len) as u32).to_le_bytes());
+        data.extend_from_slice(b"WAVEfmt ");
+        data.extend_from_slice(&16u32.to_le_bytes());
+        data.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
+        data.extend_from_slice(&1u16.to_le_bytes()); // mono
+        data.extend_from_slice(&8000u32.to_le_bytes());
+        data.extend_from_slice(&(8000u32 * 4).to_le_bytes());
+        data.extend_from_slice(&4u16.to_le_bytes());
+        data.extend_from_slice(&32u16.to_le_bytes());
+        data.extend_from_slice(b"data");
+        data.extend_from_slice(&(payload_len as u32).to_le_bytes());
+        data.extend_from_slice(&f32::NAN.to_le_bytes());
+        data.extend_from_slice(&f32::INFINITY.to_le_bytes());
+        data.extend_from_slice(&f32::NEG_INFINITY.to_le_bytes());
+        data.extend_from_slice(&0.5f32.to_le_bytes());
+        let audio = decode(&data).unwrap();
+        assert_eq!(audio.frames(), 4);
+        assert!(audio.samples.iter().all(|v| v.is_finite()));
+        assert_eq!(audio.samples[3], 0.5);
     }
 
     #[test]
