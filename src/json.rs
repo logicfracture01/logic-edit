@@ -404,9 +404,12 @@ impl<'a> Parser<'a> {
                                 {
                                     self.i += 2;
                                     let lo = self.hex4()?;
+                                    if !(0xDC00..0xE000).contains(&lo) {
+                                        return Err(self.err("invalid low surrogate"));
+                                    }
                                     0x10000
                                         + (((hi - 0xD800) as u32) << 10)
-                                        + (lo.wrapping_sub(0xDC00) as u32)
+                                        + ((lo - 0xDC00) as u32)
                                 } else {
                                     0xFFFD
                                 }
@@ -421,12 +424,27 @@ impl<'a> Parser<'a> {
                     }
                 }
                 c if c < 0x20 => return Err(self.err("control character in string")),
-                _ => {
-                    // Decode UTF-8 robustly: copy one char's worth of bytes.
-                    let rest = std::str::from_utf8(&self.b[self.i..])
-                        .map_err(|_| self.err("invalid utf-8"))?;
-                    let ch = rest.chars().next().ok_or_else(|| self.err("bad utf-8"))?;
-                    self.i += ch.len_utf8();
+                b0 => {
+                    // Decode exactly one UTF-8 character. Validating only its
+                    // own bytes keeps large strings linear instead of scanning
+                    // the whole remaining buffer per character.
+                    let len = match b0 {
+                        0x00..=0x7F => 1,
+                        0xC2..=0xDF => 2,
+                        0xE0..=0xEF => 3,
+                        0xF0..=0xF4 => 4,
+                        _ => return Err(self.err("invalid utf-8")),
+                    };
+                    let end = self.i + len;
+                    if end > self.b.len() {
+                        return Err(self.err("truncated utf-8"));
+                    }
+                    let ch = std::str::from_utf8(&self.b[self.i..end])
+                        .map_err(|_| self.err("invalid utf-8"))?
+                        .chars()
+                        .next()
+                        .ok_or_else(|| self.err("bad utf-8"))?;
+                    self.i = end;
                     out.push(ch);
                 }
             }
@@ -515,6 +533,18 @@ mod tests {
         assert!(parse("1 2").is_err());
         assert!(parse("\"\\uD83D\\uDE00\"").is_ok());
         assert_eq!(parse("\"\\uD83D\\uDE00\"").unwrap().as_str(), Some("😀"));
+    }
+
+    #[test]
+    fn long_strings_parse_and_bad_utf8_is_rejected() {
+        let text = format!("\"{}\"", "aé😀".repeat(20_000));
+        assert!(parse(&text).is_ok());
+        assert_eq!(
+            parse(r#""\uD83D""#).unwrap().as_str(),
+            Some("\u{FFFD}"),
+            "lone high surrogate becomes the replacement character"
+        );
+        assert!(parse(r#""\uD83D\u0041""#).is_err(), "bad low surrogate");
     }
 
     #[test]

@@ -23,6 +23,12 @@ impl Image {
             pixels: vec![0; (width as usize) * (height as usize) * 4],
         }
     }
+    /// Like [`Image::new`] but refuses empty or absurd canvases instead of
+    /// aborting the process on a huge allocation.
+    pub fn try_new(width: u32, height: u32) -> Result<Image> {
+        super::check_canvas(width, height)?;
+        Ok(Image::new(width, height))
+    }
     pub fn filled(width: u32, height: u32, rgba: [u8; 4]) -> Image {
         let mut img = Image::new(width, height);
         for px in img.pixels.chunks_exact_mut(4) {
@@ -452,7 +458,7 @@ pub fn decode(data: &[u8]) -> Result<Image> {
             depth
         )));
     }
-    let channels = match color {
+    let channels: usize = match color {
         0 => 1,
         2 => 3,
         3 => 1,
@@ -460,10 +466,17 @@ pub fn decode(data: &[u8]) -> Result<Image> {
         6 => 4,
         _ => return Err(LogicError::invalid("unknown PNG color type")),
     };
-    let bpp = channels * if depth == 16 { 2 } else { 1 };
-    let stride = (width as usize) * bpp;
+    let bpp = channels.checked_mul(if depth == 16 { 2 } else { 1 })
+        .ok_or_else(|| LogicError::invalid("PNG channel count overflow"))?;
+    super::check_canvas(width, height)?;
+    let stride = (width as usize)
+        .checked_mul(bpp)
+        .ok_or_else(|| LogicError::invalid("PNG stride overflow"))?;
+    let need = (stride + 1)
+        .checked_mul(height as usize)
+        .ok_or_else(|| LogicError::invalid("PNG image is too large"))?;
     let raw = zlib_decompress(&idat)?;
-    if raw.len() < (stride + 1) * height as usize {
+    if raw.len() < need {
         return Err(LogicError::invalid("PNG pixel data too short"));
     }
     let mut pixels = vec![0u8; (width as usize) * (height as usize) * 4];
@@ -611,6 +624,16 @@ pub fn encode(img: &Image) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_absurd_ihdr_dimensions_before_allocating() {
+        let img = Image::filled(2, 2, [1, 2, 3, 255]);
+        let mut data = encode(&img).unwrap();
+        // IHDR body starts at 16: width, height, then bit depth/colour.
+        data[16..20].copy_from_slice(&0x00FF_FFFFu32.to_be_bytes());
+        data[20..24].copy_from_slice(&0x00FF_FFFFu32.to_be_bytes());
+        assert!(decode(&data).is_err());
+    }
 
     #[test]
     fn checksums() {

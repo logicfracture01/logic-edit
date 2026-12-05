@@ -20,7 +20,8 @@ pub fn decode(data: &[u8]) -> Result<Image> {
     if width == 0 || height == 0 || maxval == 0 || maxval > 65535 {
         return Err(LogicError::invalid("bad PNM header"));
     }
-    let mut img = Image::new(width, height);
+    super::check_canvas(width, height)?;
+    let mut img = Image::try_new(width, height)?;
     if ascii {
         for y in 0..height {
             for x in 0..width {
@@ -39,7 +40,11 @@ pub fn decode(data: &[u8]) -> Result<Image> {
     } else {
         p.single_space()?;
         let bytes_per = if maxval > 255 { 2 } else { 1 };
-        let need = width as usize * height as usize * channels * bytes_per;
+        let need = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(channels))
+            .and_then(|n| n.checked_mul(bytes_per))
+            .ok_or_else(|| LogicError::invalid("PNM image is too large"))?;
         if p.data.len() < p.at + need {
             return Err(LogicError::invalid("PNM pixel data truncated"));
         }
@@ -149,6 +154,12 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_absurd_dimensions() {
+        assert!(decode(b"P6\n1000000000 1\n255\n").is_err());
+        assert!(decode(b"P6\n65535 65535\n255\n").is_err());
+    }
 
     #[test]
     fn ppm_roundtrip() {

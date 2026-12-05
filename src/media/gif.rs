@@ -49,6 +49,7 @@ pub fn decode(data: &[u8]) -> Result<Gif> {
     if width == 0 || height == 0 {
         return Err(LogicError::invalid("GIF has an empty logical screen"));
     }
+    super::check_canvas(width, height)?;
     let packed = data[10];
     let mut pos = 13;
     let mut global: Option<Vec<[u8; 3]>> = None;
@@ -56,7 +57,7 @@ pub fn decode(data: &[u8]) -> Result<Gif> {
         let n = 1usize << ((packed & 0x07) as usize + 1);
         global = Some(read_palette(data, &mut pos, n)?);
     }
-    let mut canvas = Image::new(width, height);
+    let mut canvas = Image::try_new(width, height)?;
     let mut frames = Vec::new();
     let mut gce: Option<(bool, u8, u16, u8)> = None; // transparency, index, delay, disposal
     while pos < data.len() {
@@ -737,6 +738,16 @@ mod tests {
 
     fn frame(w: u32, h: u32, color: [u8; 4]) -> Image {
         Image::filled(w, h, color)
+    }
+
+    #[test]
+    fn rejects_absurd_logical_screen() {
+        let mut data = Vec::new();
+        data.extend_from_slice(b"GIF89a");
+        data.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        data.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        data.extend_from_slice(&[0x70, 0, 0]);
+        assert!(decode(&data).is_err());
     }
 
     #[test]

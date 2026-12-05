@@ -479,6 +479,8 @@ impl Project {
             .unwrap();
         clip.set("in", Json::num(new_in));
         clip.set("duration", Json::num(new_dur));
+        // A shorter clip may no longer support its old outgoing transition.
+        self.normalize_transitions();
         Ok(())
     }
 
@@ -708,11 +710,7 @@ impl Project {
     }
 
     pub fn checkpoint(&self, name: &str) -> Result<PathBuf> {
-        if name.is_empty()
-            || !name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
-        {
+        if !valid_checkpoint_name(name) {
             return Err(LogicError::invalid(format!(
                 "invalid checkpoint name \"{}\"",
                 name
@@ -724,6 +722,12 @@ impl Project {
     }
 
     pub fn restore_checkpoint(&mut self, name: &str) -> Result<()> {
+        if !valid_checkpoint_name(name) {
+            return Err(LogicError::invalid(format!(
+                "invalid checkpoint name \"{}\"",
+                name
+            )));
+        }
         let file = self.dir.join(STATE_DIR).join("checkpoints").join(format!("{}.json", name));
         if !file.exists() {
             return Err(LogicError::not_found(format!(
@@ -792,6 +796,15 @@ impl Project {
         });
         Ok(marker)
     }
+}
+
+fn valid_checkpoint_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
 }
 
 fn snapshots(dir: &Path) -> Vec<PathBuf> {
@@ -1297,6 +1310,35 @@ mod tests {
         assert!(make_clip(Some(""), Some("image"), 1.0, "").is_err());
         assert!(make_clip(Some("a.png"), Some("image"), 0.0, "").is_err());
         assert!(make_clip(Some("a.png"), Some("image"), 0.0, "").is_err());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn trim_renormalizes_transitions() {
+        let dir = tempdir();
+        let mut p = Project::create(&dir, None, None, None, None).unwrap();
+        let a = clip_of(&mut p, "#ff0000", 1.0);
+        let _b = clip_of(&mut p, "#00ff00", 1.0);
+        p.set_transition(&a, "fade", 0.5).unwrap();
+        // Shrinking the clip to 0.4 s makes 0.5 s longer than the 90% cap.
+        p.trim_clip(&a, 0.0, Some(0.4)).unwrap();
+        let d = p.transitions()[0]
+            .get("duration")
+            .and_then(|v| v.as_f64())
+            .unwrap();
+        assert!((d - 0.36).abs() < 1e-6, "duration {d}");
+        p.save().unwrap();
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn checkpoint_names_cannot_escape_the_state_dir() {
+        let dir = tempdir();
+        let mut p = Project::create(&dir, None, None, None, None).unwrap();
+        assert!(p.checkpoint("..").is_err());
+        assert!(p.checkpoint("../evil").is_err());
+        assert!(p.restore_checkpoint("../evil").is_err());
+        assert!(p.checkpoint("good-name_1").is_ok());
         fs::remove_dir_all(&dir).ok();
     }
 

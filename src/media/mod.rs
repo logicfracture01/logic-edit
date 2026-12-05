@@ -18,6 +18,23 @@ pub use png::Image;
 
 use crate::util::{LogicError, Result};
 
+/// Hard ceiling on decoded canvas pixels (100 MP). Guarding here keeps a
+/// malformed header from asking for an unbounded allocation; it is well above
+/// 8K video and current phone sensors.
+pub const MAX_PIXELS: u64 = 100_000_000;
+
+/// Reject empty or absurd canvas dimensions, and checked width*height math.
+pub fn check_canvas(width: u32, height: u32) -> Result<()> {
+    let pixels = (width as u64).checked_mul(height as u64).unwrap_or(u64::MAX);
+    if width == 0 || height == 0 || pixels > MAX_PIXELS {
+        return Err(LogicError::invalid(format!(
+            "image {}x{} is outside the supported range (max {} pixels)",
+            width, height, MAX_PIXELS
+        )));
+    }
+    Ok(())
+}
+
 /// Load a still image, sniffing the format by content (never by extension).
 pub fn load(path: &str) -> Result<Image> {
     let data = std::fs::read(path)
@@ -321,6 +338,14 @@ pub fn scale_to(src: &Image, w: u32, h: u32, fit: Fit) -> Image {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canvas_limits_reject_absurd_sizes() {
+        assert!(check_canvas(0, 1).is_err());
+        assert!(check_canvas(1, 0).is_err());
+        assert!(check_canvas(65535, 65535).is_err());
+        assert!(check_canvas(7680, 4320).is_ok());
+    }
 
     #[test]
     fn colours() {

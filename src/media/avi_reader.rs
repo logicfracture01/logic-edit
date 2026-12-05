@@ -58,6 +58,7 @@ impl AviReader {
         let mut compression = *b"\0\0\0\0";
         let mut fps = 10.0;
         let mut declared_frames = 0usize;
+        let mut top_down = false;
         let mut movi: Option<(usize, usize)> = None;
 
         let mut pos = 12usize;
@@ -91,6 +92,7 @@ impl AviReader {
                                         if s.is_video {
                                             width = s.width;
                                             height = s.height;
+                                            top_down = s.top_down;
                                             bit_count = s.bit_count;
                                             compression = s.compression;
                                             if s.fps > 0.0 {
@@ -147,8 +149,11 @@ impl AviReader {
         if width == 0 || height == 0 {
             return Err(LogicError::new("E_MEDIA", "AVI has no usable dimensions"));
         }
-        let top_down = (height as i32) < 0;
+        // A negative strf height means top-down rows; the mask clears any
+        // stray sign bit from the avih fallback.
+        let top_down = top_down || (height as i32) < 0;
         let height = height & 0x7FFF_FFFF;
+        super::check_canvas(width, height)?;
         if compression != [0, 0, 0, 0]
             && &compression != b"DIB "
             && &compression != b"MJPG"
@@ -246,6 +251,7 @@ struct StreamInfo {
     is_video: bool,
     width: u32,
     height: u32,
+    top_down: bool,
     bit_count: u16,
     compression: [u8; 4],
     fps: f64,
@@ -257,6 +263,7 @@ fn parse_stream(data: &[u8], start: usize, end: usize) -> Option<StreamInfo> {
         is_video: false,
         width: 0,
         height: 0,
+        top_down: false,
         bit_count: 24,
         compression: [0; 4],
         fps: 0.0,
@@ -282,6 +289,7 @@ fn parse_stream(data: &[u8], start: usize, end: usize) -> Option<StreamInfo> {
             let h = u32_at(data, body + 8) as i32;
             info.width = w.unsigned_abs();
             info.height = h.unsigned_abs();
+            info.top_down = h < 0;
             info.bit_count = u16_at(data, body + 14);
             info.compression = fourcc(data, body + 16);
         }

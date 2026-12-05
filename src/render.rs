@@ -148,6 +148,7 @@ pub fn render(project: &Project, opts: &RenderOptions, limits: &LimitPlan, progr
     let format = format_for(&opts.out)?;
     let width = project.width().round().max(1.0) as u32;
     let height = project.height().round().max(1.0) as u32;
+    media::check_canvas(width, height)?;
     let fps = project.fps();
     if !(fps > 0.0) {
         return Err(LogicError::invalid("project.fps must be > 0"));
@@ -767,6 +768,51 @@ fn keyframe_value(tr: &Json, key: &str, local: f64) -> Option<Json> {
     }
 }
 
+/// Stable fingerprint of everything that changes composited pixels. The frame
+/// cache must never serve frames from a different timeline, range or fit.
+fn cache_fingerprint(
+    project: &Project,
+    opts: &RenderOptions,
+    width: u32,
+    height: u32,
+    fps: f64,
+    from: f64,
+) -> String {
+    let mut probe = Json::obj();
+    probe.set(
+        "timeline",
+        project
+            .data
+            .get("timeline")
+            .cloned()
+            .unwrap_or(Json::Null),
+    );
+    if let Some(transitions) = project.data.get("transitions") {
+        probe.set("transitions", transitions.clone());
+    }
+    probe.set(
+        "background",
+        project
+            .data
+            .get("background")
+            .cloned()
+            .unwrap_or(Json::Null),
+    );
+    probe.set("width", Json::Int(width as i64));
+    probe.set("height", Json::Int(height as i64));
+    probe.set("fps", Json::num(fps));
+    probe.set("from", Json::num(from));
+    probe.set("fit", Json::str(format!("{:?}", opts.fit).to_ascii_lowercase()));
+    let text = probe.stringify();
+    // FNV-1a 64: stable across runs and platforms.
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in text.bytes() {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{:016x}", hash)
+}
+
 /// Render frames to PNG cache first; intact files from a killed run are reused.
 fn prepare_frames(
     project: &Project,
@@ -781,7 +827,7 @@ fn prepare_frames(
     workers: usize,
 ) -> Result<Vec<PathBuf>> {
     let key = format!(
-        "{}-{}x{}-{}",
+        "{}-{}x{}-{}-{}",
         Path::new(&opts.out)
             .file_stem()
             .and_then(|s| s.to_str())
@@ -789,7 +835,8 @@ fn prepare_frames(
             .replace(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_', "_"),
         width,
         height,
-        (fps * 1000.0).round() as i64
+        (fps * 1000.0).round() as i64,
+        cache_fingerprint(project, opts, width, height, fps, from)
     );
     let dir = project.dir.join(crate::project::STATE_DIR).join("frames").join(key);
     fs::create_dir_all(&dir).map_err(|e| LogicError::io(format!("cache dir: {}", e)))?;
@@ -821,7 +868,7 @@ fn prepare_jpeg_frames(
     workers: usize,
 ) -> Result<Vec<PathBuf>> {
     let key = format!(
-        "{}-{}x{}-{}-mjpeg",
+        "{}-{}x{}-{}-{}-mjpeg",
         Path::new(&opts.out)
             .file_stem()
             .and_then(|s| s.to_str())
@@ -829,7 +876,8 @@ fn prepare_jpeg_frames(
             .replace(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_', "_"),
         width,
         height,
-        (fps * 1000.0).round() as i64
+        (fps * 1000.0).round() as i64,
+        cache_fingerprint(project, opts, width, height, fps, from)
     );
     let dir = project.dir.join(crate::project::STATE_DIR).join("frames").join(key);
     fs::create_dir_all(&dir).map_err(|e| LogicError::io(format!("cache dir: {}", e)))?;
@@ -1053,13 +1101,14 @@ fn render_avi(
 ) -> Result<(u64, String)> {
     let frames = frame_count(from, to, fps);
     let out = project.resolve(&opts.out);
-    let file = File::create(&out).map_err(|e| LogicError::io(format!("cannot create output: {}", e)))?;
     let audio = avi_audio(project, from, to, fps, frames)?;
     if opts.mjpeg {
         // Encode JPEGs in parallel; the writer only concatenates them.
         let paths = prepare_jpeg_frames(
             project, sched, opts, width, height, fps, from, frames, progress, workers,
         )?;
+        let file =
+            File::create(&out).map_err(|e| LogicError::io(format!("cannot create output: {}", e)))?;
         let mut writer = MjpegAviWriter::new_with_audio(
             BufWriter::new(file),
             width,
@@ -1083,6 +1132,8 @@ fn render_avi(
     let paths = prepare_frames(
         project, sched, opts, width, height, fps, from, frames, progress, workers,
     )?;
+    let file =
+        File::create(&out).map_err(|e| LogicError::io(format!("cannot create output: {}", e)))?;
     let mut writer =
         AviWriter::new_with_audio(BufWriter::new(file), width, height, fps, frames, audio)?;
     for p in &paths {
@@ -1236,11 +1287,54 @@ fn render_sequence(
     };
     let dir = pattern.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| project.dir.clone());
     fs::create_dir_all(&dir).map_err(|e| LogicError::io(format!("cannot create frames dir: {}", e)))?;
+    let fingerprint = cache_fingerprint(project, opts, width, height, fps, from);
+    let stamp = sequence_stamp(&dir, opts);
+    let same = fs::read_to_string(&stamp)
+        .ok()
+        .and_then(|text| crate::json::parse(&text).ok())
+        .and_then(|data| {
+            data.get("fingerprint")
+                .and_then(|v| v.as_str())
+                .map(|v| v == fingerprint)
+        })
+        .unwrap_or(false);
+    // Record the fingerprint first: a crash mid-render still lets the next run
+    // resume the same timeline, while a changed timeline forces a rewrite.
+    let mut record = Json::obj();
+    record.set("fingerprint", Json::str(fingerprint));
+    write_atomic(&stamp, record.stringify().as_bytes())?;
+    let mut local = opts.clone();
+    if !same {
+        local.overwrite = true;
+    }
     let paths = render_frames(
-        project, sched, opts, width, height, fps, from, frames, progress, workers,
+        project, sched, &local, width, height, fps, from, frames, progress, workers,
         |i| frame_path(&pattern, i + 1),
     )?;
     Ok((paths.len() as u64, "sequence".to_string()))
+}
+
+/// A short, filesystem-safe tag for a sequence target (used by the stamp file).
+fn sequence_tag(out: &str) -> String {
+    let stem = Path::new(out)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("frames");
+    let mut tag: String = stem
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    if tag.is_empty() {
+        tag.push_str("frames");
+    }
+    tag
+}
+
+/// Sidecar recording which render produced a frame directory. When the
+/// fingerprint changes (different timeline, range or fit) old intact frames
+/// must not be adopted as if they belonged to this render.
+fn sequence_stamp(dir: &Path, opts: &RenderOptions) -> PathBuf {
+    dir.join(format!(".logic-edit-{}-render.json", sequence_tag(&opts.out)))
 }
 
 fn frame_path(pattern: &Path, n: u32) -> PathBuf {
@@ -1700,5 +1794,67 @@ mod tests {
         clip.set("transform", tr);
         assert_eq!(transform_number(clip.get("transform"), "opacity", 0.5), Some(0.5));
         assert_eq!(transform_number(clip.get("transform"), "opacity", -1.0), Some(0.0));
+    }
+
+    #[test]
+    fn cache_fingerprint_follows_timeline_and_range() {
+        let dir = tempdir();
+        let mut p = still_project(&dir);
+        let opts = RenderOptions::from_flags("a.avi");
+        let a = cache_fingerprint(&p, &opts, 4, 4, 10.0, 0.0);
+        let b = cache_fingerprint(&p, &opts, 4, 4, 10.0, 0.5);
+        assert_ne!(a, b, "range must change the fingerprint");
+        let id = p
+            .timeline()
+            .first()
+            .and_then(|c| c.get("id"))
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string();
+        p.clip_mut(&id).unwrap().set("color", Json::str("#0000ff"));
+        let c = cache_fingerprint(&p, &opts, 4, 4, 10.0, 0.0);
+        assert_ne!(a, c, "timeline edits must change the fingerprint");
+        let d = cache_fingerprint(&p, &opts, 4, 4, 10.0, 0.0);
+        assert_eq!(c, d, "fingerprint must be stable");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn sequence_rerender_does_not_adopt_frames_from_another_timeline() {
+        let dir = tempdir();
+        let mut p = still_project(&dir);
+        let mut opts = RenderOptions::from_flags("frames");
+        opts.to = 0.5;
+        render(&p, &opts, &plan(), false).unwrap();
+        let first = png::decode(&fs::read(dir.join("frames/000001.png")).unwrap()).unwrap();
+        assert_eq!(first.pixel(1, 1), [255, 0, 0, 255]);
+
+        let id = p
+            .timeline()
+            .first()
+            .and_then(|c| c.get("id"))
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string();
+        p.clip_mut(&id).unwrap().set("color", Json::str("#0000ff"));
+        p.save().unwrap();
+        render(&p, &opts, &plan(), false).unwrap();
+        let again = png::decode(&fs::read(dir.join("frames/000001.png")).unwrap()).unwrap();
+        assert_eq!(again.pixel(1, 1), [0, 0, 255, 255]);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn failed_frame_preparation_leaves_no_target_file() {
+        let dir = tempdir();
+        let mut p = Project::create(&dir, Some("r"), Some(4.0), Some(4.0), Some(10.0)).unwrap();
+        let mut clip = make_clip(Some("missing.png"), Some("image"), 0.5, "x").unwrap();
+        clip.set("src", Json::str("missing.png"));
+        p.add_clip(clip, None).unwrap();
+        let mut opts = RenderOptions::from_flags("clip.avi");
+        opts.to = 0.5;
+        assert!(render(&p, &opts, &plan(), false).is_err());
+        assert!(!dir.join("clip.avi").exists(), "failed render left an empty file");
+        fs::remove_dir_all(&dir).ok();
     }
 }

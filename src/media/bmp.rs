@@ -25,8 +25,12 @@ pub fn decode(data: &[u8]) -> Result<Image> {
     let width = width_i as u32;
     let height = height_i.unsigned_abs();
     let top_down = height_i < 0;
+    super::check_canvas(width, height)?;
     let row_bytes = ((width as usize * bpp as usize + 31) / 32) * 4;
-    if offset + row_bytes * height as usize > data.len() {
+    let need = row_bytes
+        .checked_mul(height as usize)
+        .ok_or_else(|| LogicError::invalid("BMP image is too large"))?;
+    if offset.checked_add(need).map_or(true, |end| end > data.len()) {
         return Err(LogicError::invalid("BMP pixel data truncated"));
     }
     let palette: Vec<[u8; 4]> = if bpp <= 8 {
@@ -44,7 +48,7 @@ pub fn decode(data: &[u8]) -> Result<Image> {
     } else {
         Vec::new()
     };
-    let mut img = Image::new(width, height);
+    let mut img = Image::try_new(width, height)?;
     for y in 0..height {
         let src_y = if top_down { y } else { height - 1 - y };
         let row = offset + src_y as usize * row_bytes;
@@ -116,6 +120,18 @@ pub fn encode(img: &Image) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_absurd_dimensions() {
+        let mut data = vec![0u8; 54];
+        data[0..2].copy_from_slice(b"BM");
+        data[10..14].copy_from_slice(&54u32.to_le_bytes());
+        data[14..18].copy_from_slice(&40u32.to_le_bytes());
+        data[18..22].copy_from_slice(&1_000_000_000i32.to_le_bytes());
+        data[22..26].copy_from_slice(&1i32.to_le_bytes());
+        data[28..30].copy_from_slice(&24u16.to_le_bytes());
+        assert!(decode(&data).is_err());
+    }
 
     #[test]
     fn roundtrip() {
