@@ -348,6 +348,76 @@ mod tests {
     }
 
     #[test]
+    fn decoders_reject_every_truncation_without_panicking() {
+        let img = Image::filled(8, 8, [10, 20, 30, 255]);
+        let png_data = png::encode(&img).unwrap();
+        let jpeg_data = jpeg_encode::encode(&img, 80).unwrap();
+        let bmp_data = bmp::encode(&img);
+        let ppm_data = pnm::encode_ppm(&img);
+        let gif_data = gif::encode(&[img.clone()], 5.0, true).unwrap();
+        let wav_data = wav::encode(&wav::Audio {
+            sample_rate: 8000,
+            channels: 1,
+            samples: vec![0.0; 16],
+        });
+        let avi_data = {
+            let mut w = avi::AviWriter::new(Vec::new(), 8, 8, 5.0, 2).unwrap();
+            w.add_frame(&img).unwrap();
+            w.add_frame(&img).unwrap();
+            w.finish().unwrap()
+        };
+        for end in 0..png_data.len() {
+            let _ = png::decode(&png_data[..end]);
+        }
+        for end in 0..jpeg_data.len() {
+            let _ = jpeg::decode(&jpeg_data[..end]);
+        }
+        for end in 0..bmp_data.len() {
+            let _ = bmp::decode(&bmp_data[..end]);
+        }
+        for end in 0..ppm_data.len() {
+            let _ = pnm::decode(&ppm_data[..end]);
+        }
+        for end in 0..gif_data.len() {
+            let _ = gif::decode(&gif_data[..end]);
+        }
+        for end in 0..wav_data.len() {
+            let _ = wav::decode(&wav_data[..end]);
+        }
+        for end in 0..avi_data.len() {
+            let _ = avi_reader::AviReader::parse(avi_data[..end].to_vec());
+        }
+        // Trailing bytes after a complete file must be ignored or rejected,
+        // never indexed past the end.
+        for extra in [1usize, 2, 3, 7, 13, 64] {
+            for fill in [0x00u8, 0x7F, 0xFF] {
+                let tail = std::iter::repeat_n(fill, extra);
+                let mut g = png_data.clone();
+                g.extend(tail.clone());
+                let _ = png::decode(&g);
+                let mut g = jpeg_data.clone();
+                g.extend(tail.clone());
+                let _ = jpeg::decode(&g);
+                let mut g = bmp_data.clone();
+                g.extend(tail.clone());
+                let _ = bmp::decode(&g);
+                let mut g = ppm_data.clone();
+                g.extend(tail.clone());
+                let _ = pnm::decode(&g);
+                let mut g = gif_data.clone();
+                g.extend(tail.clone());
+                let _ = gif::decode(&g);
+                let mut g = wav_data.clone();
+                g.extend(tail.clone());
+                let _ = wav::decode(&g);
+                let mut g = avi_data.clone();
+                g.extend(tail);
+                let _ = avi_reader::AviReader::parse(g);
+            }
+        }
+    }
+
+    #[test]
     fn colours() {
         assert_eq!(parse_color("#ff0000").unwrap(), [255, 0, 0, 255]);
         assert_eq!(parse_color("#f00").unwrap(), [255, 0, 0, 255]);

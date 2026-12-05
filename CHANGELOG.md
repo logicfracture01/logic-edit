@@ -73,6 +73,12 @@
   `audio volume|pan 0` is rejected instead of editing track 1.
 - `--time` is rejected for animation/WAV targets and `--range` for a single
   still, instead of being silently ignored.
+- JPEG marker parsing bounds-checks DRI, SOF component tables, the APP14 Adobe
+  marker and the SOS scan header before indexing. A truncated or corrupt JPEG
+  no longer panics with an out-of-bounds index (found by a truncation sweep).
+- Added a decoder robustness test that truncates and appends garbage to valid
+  PNG/JPEG/BMP/PNM/GIF/WAV/AVI files at every byte, so malformed media always
+  returns an error instead of aborting the process.
 
 ## 0.0.2 — 2026-12-05
 

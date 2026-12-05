@@ -180,7 +180,7 @@ pub fn decode(data: &[u8]) -> Result<Image> {
             0xD0..=0xD7 => {}
             0xDD => {
                 let len = read_len(data, pos)?;
-                if len < 4 {
+                if len < 4 || pos + len > data.len() {
                     return Err(LogicError::invalid("short JPEG DRI"));
                 }
                 restart_interval =
@@ -189,7 +189,7 @@ pub fn decode(data: &[u8]) -> Result<Image> {
             }
             0xC0 | 0xC1 | 0xC2 => {
                 let len = read_len(data, pos)?;
-                if len < 8 + 3 {
+                if len < 8 + 3 || pos + len > data.len() {
                     return Err(LogicError::invalid("short JPEG SOF"));
                 }
                 let precision = data[pos + 2];
@@ -202,7 +202,7 @@ pub fn decode(data: &[u8]) -> Result<Image> {
                 let h = u16::from_be_bytes([data[pos + 3], data[pos + 4]]) as usize;
                 let w = u16::from_be_bytes([data[pos + 5], data[pos + 6]]) as usize;
                 let nc = data[pos + 7] as usize;
-                if w == 0 || h == 0 || nc == 0 || nc > 4 {
+                if w == 0 || h == 0 || nc == 0 || nc > 4 || len < 8 + nc * 3 {
                     return Err(LogicError::invalid("bad JPEG frame header"));
                 }
                 if w * h > MAX_PIXELS {
@@ -327,7 +327,7 @@ pub fn decode(data: &[u8]) -> Result<Image> {
             }
             0xEE => {
                 // APP14 Adobe marker carries the colour transform.
-                if pos + 13 <= data.len() && &data[pos + 2..pos + 7] == b"Adobe" {
+                if pos + 14 <= data.len() && &data[pos + 2..pos + 7] == b"Adobe" {
                     adobe_transform = Some(data[pos + 13]);
                 }
                 let len = read_len(data, pos)?;
@@ -339,7 +339,7 @@ pub fn decode(data: &[u8]) -> Result<Image> {
                     return Err(LogicError::invalid("short JPEG SOS"));
                 }
                 let ns = data[pos + 2] as usize;
-                if ns == 0 || ns > 4 {
+                if ns == 0 || ns > 4 || len < 6 + ns * 2 {
                     return Err(LogicError::invalid("bad JPEG scan header"));
                 }
                 let mut order: Vec<(usize, usize, usize)> = Vec::with_capacity(ns);
