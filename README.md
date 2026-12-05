@@ -5,7 +5,7 @@ ffprobe, no external media binaries, no Rust crate dependencies.** The whole
 media path — JSON, PNG, BMP, PNM, WAV, APNG, AVI, GIF, JPEG — is implemented in
 this repository.
 
-- Rust 2021, `std` only (75 unit tests at the time of writing)
+- Rust 2021, `std` only (94 unit tests at the time of writing)
 - `project.json` schema compatible with the JavaScript Logic Edit
 - Crash-safe job journal: interrupted renders are detected and can resume
 - Built-in compute limiter: CPU affinity, niceness, worker count, optional
@@ -25,6 +25,13 @@ git clone https://github.com/logicfracture01/logic-edit
 cd logic-edit
 cargo build --release          # no network, no crates
 ./target/release/logic-edit --version
+```
+
+Prebuilt Android aarch64 binaries are under
+[releases](https://github.com/logicfracture01/logic-edit/releases) (latest
+`v0.0.2`, with a `.sha256`).
+
+```sh
 ```
 
 Install on your `PATH` if you like:
