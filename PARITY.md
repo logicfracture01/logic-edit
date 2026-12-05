@@ -30,7 +30,7 @@ guessing or a corrupt output file is a bug.
 | Markers | yes | yes | yes | add/list |
 | Multi-track video | no | partial | yes | single video track + audio overlays |
 | Nested sequences / compound clips | no | no | yes | — |
-| Transitions (crossfade, wipe) | no | yes | yes | stored in JSON, not rendered |
+| Transitions (crossfade, wipe) | yes | yes | yes | 16 native types; no ffmpeg xfade |
 | Clip effects / filters | no | yes | yes | brightness, blur, LUT, … |
 | Text / titles | no | partial | yes | — |
 | Masks / tracking / keying | no | no | yes | — |

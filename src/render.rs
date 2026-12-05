@@ -311,6 +311,19 @@ impl Cache {
     }
 }
 
+/// Timeline spans: `(clip index, start, end)` after transition overlaps.
+fn spans(project: &Project) -> Vec<(usize, f64, f64)> {
+    let clips = project.timeline();
+    let mut out = Vec::with_capacity(clips.len());
+    let mut start = 0.0;
+    for (i, clip) in clips.iter().enumerate() {
+        let dur = clip_duration(clip);
+        out.push((i, start, start + dur));
+        start += dur - project.overlap_after(clip);
+    }
+    out
+}
+
 /// Composite one frame at absolute timeline time `t`.
 fn composite_frame(
     project: &Project,
@@ -331,22 +344,55 @@ fn composite_frame(
     let mut canvas = Image::filled(width, height, bg);
 
     let clips = project.timeline();
-    let mut start = 0.0;
-    let mut hit: Option<(usize, f64)> = None;
-    for (i, clip) in clips.iter().enumerate() {
-        let dur = clip_duration(clip);
-        if t >= start && t < start + dur {
-            hit = Some((i, t - start));
-            break;
-        }
-        start += dur;
-    }
-    let Some((index, local)) = hit else {
+    let spans = spans(project);
+    let active: Vec<(usize, f64)> = spans
+        .iter()
+        .filter(|(_, start, end)| t >= *start && t < *end)
+        .map(|(i, start, _)| (*i, t - start))
+        .collect();
+    if active.is_empty() {
         return Ok(canvas);
-    };
-    let clip = &clips[index];
-    let layer = render_clip(project, clip, local, width, height, fit, cache)?;
-    for (dst, src) in canvas.pixels.chunks_exact_mut(4).zip(layer.pixels.chunks_exact(4)) {
+    }
+
+    let mut layer: Option<Image> = None;
+    for (k, (index, local)) in active.iter().enumerate() {
+        let current = render_clip(project, &clips[*index], *local, width, height, fit, cache)?;
+        let Some(previous) = layer.take() else {
+            layer = Some(current);
+            continue;
+        };
+        let prev_index = active[k - 1].0;
+        let transition = if *index == prev_index + 1 {
+            project
+                .transition_after(&clips[prev_index])
+                .filter(|(_, d)| t >= spans[*index].1 && *d > 0.0)
+        } else {
+            None
+        };
+        layer = Some(match transition {
+            Some((kind, duration)) => {
+                let p = (t - spans[*index].1) / duration;
+                crate::transition::blend(&previous, &current, &kind, p)?
+            }
+            None => {
+                let mut base = previous;
+                for (dst, src) in base
+                    .pixels
+                    .chunks_exact_mut(4)
+                    .zip(current.pixels.chunks_exact(4))
+                {
+                    media::blend(dst, [src[0], src[1], src[2], src[3]]);
+                }
+                base
+            }
+        });
+    }
+    let layer = layer.unwrap_or_else(|| Image::filled(width, height, bg));
+    for (dst, src) in canvas
+        .pixels
+        .chunks_exact_mut(4)
+        .zip(layer.pixels.chunks_exact(4))
+    {
         media::blend(dst, [src[0], src[1], src[2], src[3]]);
     }
     Ok(canvas)
@@ -1031,6 +1077,40 @@ mod tests {
         let r = render(&p, &opts, &plan(), false).unwrap();
         assert_eq!(r.format, "avi");
         assert!(fs::metadata(dir.join("clip.avi")).unwrap().len() > 100);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn renders_crossfade_between_colours() {
+        let dir = tempdir();
+        let mut p = Project::create(&dir, Some("r"), Some(4.0), Some(4.0), Some(10.0)).unwrap();
+        let a = p
+            .add_clip(make_clip(None, Some("color"), 1.0, "#ff0000").unwrap(), None)
+            .unwrap();
+        let b = p
+            .add_clip(make_clip(None, Some("color"), 1.0, "#0000ff").unwrap(), None)
+            .unwrap();
+        p.set_transition(
+            a.get("id").and_then(|v| v.as_str()).unwrap(),
+            "fade",
+            0.5,
+        )
+        .unwrap();
+        p.save().unwrap();
+        assert_eq!(p.duration(), 1.5);
+
+        let mut opts = RenderOptions::from_flags("mid.png");
+        opts.time = 0.75;
+        render(&p, &opts, &plan(), false).unwrap();
+        let mid = png::decode(&fs::read(dir.join("mid.png")).unwrap()).unwrap();
+        assert_eq!(mid.pixel(2, 2), [128, 0, 128, 255]);
+
+        let mut opts = RenderOptions::from_flags("clip.avi");
+        let r = render(&p, &opts, &plan(), false).unwrap();
+        assert_eq!(r.frames, 15);
+        assert!(dir.join("clip.avi").exists());
+
+        p.save().unwrap();
         fs::remove_dir_all(&dir).ok();
     }
 

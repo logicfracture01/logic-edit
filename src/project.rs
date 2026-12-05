@@ -213,9 +213,129 @@ impl Project {
             row.set("index", Json::Int(index as i64));
             row.set("start", Json::num(round(t)));
             rows.push(row);
-            t += clip_duration(clip);
+            t += clip_duration(clip) - self.overlap_after(clip);
         }
         rows
+    }
+
+    /// Transition records, in timeline order.
+    pub fn transitions(&self) -> Vec<Json> {
+        self.data
+            .get("transitions")
+            .and_then(|v| v.as_arr())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Overlap in seconds created by the transition after `clip`.
+    pub fn overlap_after(&self, clip: &Json) -> f64 {
+        let id = clip.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        if id.is_empty() {
+            return 0.0;
+        }
+        let Some(i) = self
+            .timeline()
+            .iter()
+            .position(|c| c.get("id").and_then(|v| v.as_str()) == Some(id))
+        else {
+            return 0.0;
+        };
+        let Some(next) = self.timeline().get(i + 1).cloned() else {
+            return 0.0;
+        };
+        let d = self
+            .transitions()
+            .iter()
+            .find(|tr| tr.get("after").and_then(|v| v.as_str()) == Some(id))
+            .and_then(|tr| tr.get("duration"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let max = clip_duration(clip).min(clip_duration(&next)) * 0.9;
+        d.clamp(0.0, max)
+    }
+
+    /// `(type, duration)` of the transition after `clip`, if one renders.
+    pub fn transition_after(&self, clip: &Json) -> Option<(String, f64)> {
+        let id = clip.get("id").and_then(|v| v.as_str())?;
+        let tr = self
+            .transitions()
+            .into_iter()
+            .find(|tr| tr.get("after").and_then(|v| v.as_str()) == Some(id))?;
+        let kind = tr.get("type").and_then(|v| v.as_str()).unwrap_or("fade");
+        let duration = self.overlap_after(clip);
+        if duration <= 0.0 {
+            return None;
+        }
+        Some((kind.to_string(), duration))
+    }
+
+    /// Replace the transition after `after`. Duration is clamped to 90% of the
+    /// shorter adjacent clip.
+    pub fn set_transition(&mut self, after: &str, kind: &str, duration: f64) -> Result<Json> {
+        if !crate::transition::supported(kind) {
+            return Err(LogicError::invalid(format!(
+                "unknown transition \"{}\" (supported: {})",
+                kind,
+                crate::transition::TYPES.join(", ")
+            )));
+        }
+        if !(duration > 0.0) || !duration.is_finite() {
+            return Err(LogicError::invalid("transition duration must be > 0"));
+        }
+        let (i, clip) = self
+            .find_clip(after)
+            .map(|(i, c)| (i, c.clone()))
+            .ok_or_else(|| LogicError::not_found(format!("no clip with id \"{}\"", after)))?;
+        let next = self
+            .timeline()
+            .get(i + 1)
+            .cloned()
+            .ok_or_else(|| LogicError::invalid("a transition needs a following clip"))?;
+        let max = clip_duration(&clip).min(clip_duration(&next)) * 0.9;
+        if duration > max + 1e-9 {
+            return Err(LogicError::invalid(format!(
+                "transition is too long (max {}s between these clips)",
+                round(max)
+            )));
+        }
+        let mut entry = Json::obj();
+        entry.set("after", Json::str(after));
+        entry.set("type", Json::str(kind));
+        entry.set("duration", Json::num(round(duration)));
+        self.remove_transition(after);
+        self.ensure_transitions().push(entry.clone());
+        Ok(entry)
+    }
+
+    /// Drop the transition after `after`, returning whether one existed.
+    pub fn remove_transition(&mut self, after: &str) -> bool {
+        let Some(list) = self.transitions_mut() else {
+            return false;
+        };
+        let before = list.len();
+        list.retain(|tr| tr.get("after").and_then(|v| v.as_str()) != Some(after));
+        list.len() != before
+    }
+
+    pub fn clear_transitions(&mut self) {
+        self.data.set("transitions", Json::Arr(Vec::new()));
+    }
+
+    fn ensure_transitions(&mut self) -> &mut Vec<Json> {
+        if self.data.get("transitions").and_then(|v| v.as_arr()).is_none() {
+            self.data.set("transitions", Json::Arr(Vec::new()));
+        }
+        self.data
+            .get_mut("transitions")
+            .and_then(|v| v.as_arr_mut())
+            .expect("transitions array was just created")
+    }
+
+    fn transitions_mut(&mut self) -> Option<&mut Vec<Json>> {
+        if self.data.get("transitions").and_then(|v| v.as_arr()).is_none() {
+            return None;
+        }
+        self.data.get_mut("transitions").and_then(|v| v.as_arr_mut())
     }
 
     pub fn duration(&self) -> f64 {
@@ -585,6 +705,36 @@ pub fn validate(data: &Json) -> Result<()> {
     for (i, clip) in timeline.iter().enumerate() {
         validate_clip(clip, i)?;
     }
+    if let Some(list) = data.get("transitions").and_then(|v| v.as_arr()) {
+        for (i, tr) in list.iter().enumerate() {
+            let where_ = format!("transition #{}", i + 1);
+            let after = tr.get("after").and_then(|v| v.as_str()).unwrap_or("");
+            let Some(at) = timeline
+                .iter()
+                .position(|c| c.get("id").and_then(|v| v.as_str()) == Some(after))
+            else {
+                return Err(LogicError::invalid(format!(
+                    "{}: after \"{}\" is not a clip",
+                    where_, after
+                )));
+            };
+            if at + 1 >= timeline.len() {
+                return Err(LogicError::invalid(format!(
+                    "{}: clip \"{}\" has no following clip",
+                    where_, after
+                )));
+            }
+            match tr.get("duration").and_then(|v| v.as_f64()) {
+                Some(d) if d > 0.0 && d.is_finite() => {}
+                _ => {
+                    return Err(LogicError::invalid(format!(
+                        "{}: duration must be > 0",
+                        where_
+                    )))
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -707,6 +857,33 @@ mod tests {
         assert_eq!(p.timeline().len(), 1);
         p.add_marker(2.0, "beat").unwrap();
         assert_eq!(p.data.get("markers").unwrap().as_arr().unwrap().len(), 1);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn transitions_shorten_duration_and_starts() {
+        let dir = tempdir();
+        let mut p = Project::create(&dir, None, None, None, None).unwrap();
+        let a = clip_id(
+            &p.add_clip(make_clip(None, Some("color"), 2.0, "#ff0000").unwrap(), None)
+                .unwrap(),
+        )
+        .to_string();
+        let b = clip_id(
+            &p.add_clip(make_clip(None, Some("color"), 2.0, "#0000ff").unwrap(), None)
+                .unwrap(),
+        )
+        .to_string();
+        assert_eq!(p.duration(), 4.0);
+        p.set_transition(&a, "fade", 0.5).unwrap();
+        assert_eq!(p.duration(), 3.5);
+        let rows = p.with_starts();
+        assert_eq!(rows[1].get("start").unwrap().as_f64(), Some(1.5));
+        assert!(p.set_transition(&a, "fade", 1.9).is_err());
+        assert!(p.set_transition(&a, "pixelize", 0.5).is_err());
+        assert!(p.set_transition(&b, "fade", 0.5).is_err());
+        assert!(p.remove_transition(&a));
+        assert_eq!(p.duration(), 4.0);
         fs::remove_dir_all(&dir).ok();
     }
 

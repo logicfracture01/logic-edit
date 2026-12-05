@@ -27,6 +27,8 @@ PROJECT
   trim <id> --start <t> [--end <t>]
   split <id> --at <t>     split a clip by offset from its start
   marker add <t> [--name] | marker list
+  transition [list] | <clip> [duration] [--type fade|wipeleft|slideleft|...]
+  transition <clip> --off | transition --clear
   undo | redo | history
   audio add <file>|list|rm <n>|volume <n> --volume <v>|pan <n> --pan <p>
   checkpoint <name> | checkpoints | restore <name>
@@ -161,7 +163,7 @@ const GLOBAL_FLAGS: &[&str] = &[
 ];
 
 fn bool_flags() -> &'static [&'static str] {
-    &["json", "dry-run", "all", "force", "help", "version"]
+    &["json", "dry-run", "all", "force", "help", "version", "off", "clear"]
 }
 
 fn project_from_flags(f: &Flags) -> Result<Project> {
@@ -451,6 +453,7 @@ pub fn run(args: &[String]) -> Result<Option<Json>> {
             Ok(Some(out))
         }
         "marker" => marker_cmd(&f, &rest),
+        "transition" => transition_cmd(&f, &rest),
         "audio" => audio_cmd(&f, &rest),
         "doctor" => {
             let opts = limit_options(&f)?;
@@ -655,6 +658,80 @@ fn marker_cmd(f: &Flags, rest: &[String]) -> Result<Option<Json>> {
             other
         ))),
     }
+}
+
+/// Accept a clip id or a 1-based index, like the JS editor.
+fn resolve_clip_id(p: &Project, key: &str) -> Option<String> {
+    if p.find_clip(key).is_some() {
+        return Some(key.to_string());
+    }
+    let n: usize = key.parse().ok()?;
+    let clip = p.timeline().get(n.checked_sub(1)?)?;
+    clip.get("id")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+}
+
+fn transition_cmd(f: &Flags, rest: &[String]) -> Result<Option<Json>> {
+    f.rejects_unknown(&["type", "off", "clear"])?;
+    let mut p = project_from_flags(f)?;
+    let list = |p: &Project| {
+        let mut out = Json::obj();
+        out.set("transitions", Json::Arr(p.transitions()));
+        out.set(
+            "types",
+            Json::Arr(
+                crate::transition::TYPES
+                    .iter()
+                    .map(|t| Json::str(*t))
+                    .collect(),
+            ),
+        );
+        out
+    };
+    if f.has("clear") {
+        p.snapshot()?;
+        p.clear_transitions();
+        p.save()?;
+        return Ok(Some(list(&p)));
+    }
+    let Some(first) = rest.first() else {
+        return Ok(Some(list(&p)));
+    };
+    if first == "list" {
+        return Ok(Some(list(&p)));
+    }
+    let first = resolve_clip_id(&p, first)
+        .ok_or_else(|| LogicError::not_found(format!("no clip with id \"{}\"", first)))?;
+    if f.has("off") {
+        p.snapshot()?;
+        let removed = p.remove_transition(&first);
+        p.save()?;
+        let mut out = list(&p);
+        out.set("removed", Json::Bool(removed));
+        return Ok(Some(out));
+    }
+    let index = p
+        .find_clip(&first)
+        .map(|(i, _)| i)
+        .ok_or_else(|| LogicError::not_found(format!("no clip with id \"{}\"", first)))?;
+    let duration = match rest.get(1) {
+        Some(v) => parse_time(v)?,
+        None => 0.5,
+    };
+    let kind = f.value("type").unwrap_or("fade");
+    p.snapshot()?;
+    let entry = p.set_transition(&first, kind, duration)?;
+    p.save()?;
+    let mut out = Json::obj();
+    out.set("after", Json::Int(index as i64 + 1));
+    out.set("type", entry.get("type").cloned().unwrap_or(Json::Null));
+    out.set(
+        "duration",
+        entry.get("duration").cloned().unwrap_or(Json::Null),
+    );
+    out.set("total", Json::Int(p.transitions().len() as i64));
+    Ok(Some(out))
 }
 
 fn render_cmd(f: &Flags, rest: &[String]) -> Result<Option<Json>> {

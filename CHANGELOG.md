@@ -4,6 +4,10 @@
 
 - Native baseline JPEG encoder (4:4:4, quality 90) and `.jpg`/`.jpeg` still
   output. No external codec is used.
+- Native transitions: `transition <clip> [duration] --type <name>` overlaps the
+  following clip. Types: fade/crossfade/dissolve, fadeblack/fadewhite,
+  wipe*, slide*, circleopen/circleclose, zoomin. Overlaps shorten timeline
+  duration and `start` values; unsupported types fail with `E_INVALID`.
 - `render --codec mjpeg` writes MJPEG AVI (quality 85) with PCM audio. Sizes are
   patched on finish and interrupted renders resume from the frame cache.
 

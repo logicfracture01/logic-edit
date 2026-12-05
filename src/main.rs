@@ -8,6 +8,7 @@ mod limits;
 mod media;
 mod project;
 mod render;
+mod transition;
 mod util;
 
 use json::Json;

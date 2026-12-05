@@ -94,8 +94,36 @@ exit non-zero, so scripts never have to parse prose.
 | `undo`, `redo`, `history` | Snapshot-based history in `.logic-edit/`. |
 | `checkpoint <name>`, `checkpoints`, `restore <name>` | Named project states. |
 | `marker add <t> --name <s>`, `marker list` | Timeline markers. |
+| `transition <clip> [duration] [--type <name>]` | Overlap the next clip with a native blend. |
+| `transition <clip> --off`, `transition --clear` | Remove one/all transitions. |
 
 `<t>` accepts seconds (`2.5`), `mm:ss` (`1:30`) or `hh:mm:ss.mmm`.
+`<clip>` is a clip id or a 1-based index.
+
+### Transitions
+
+A transition belongs to the clip before it and pulls the next clip back by
+`duration` seconds, so the following clip starts earlier and total duration
+shrinks by the overlap (maximum 90% of the shorter neighbour). Video clips keep
+their own local time; audio overlays keep absolute timeline times.
+
+```sh
+logic-edit transition 1 0.5 --type fade       # clip 1 crossfades into clip 2
+logic-edit transition 1 0.5 --type wipeleft   # hard vertical wipe
+logic-edit transition 1 --off                 # back to a hard cut
+logic-edit transition                         # list records + supported types
+```
+
+Supported types (anything else is `E_INVALID`, never a silent cut):
+
+`fade`, `crossfade`, `dissolve`, `fadeblack`, `fadewhite`, `wipeleft`,
+`wiperight`, `wipeup`, `wipedown`, `slideleft`, `slideright`, `slideup`,
+`slidedown`, `circleopen`, `circleclose`, `zoomin`.
+
+`wiperight`/`wipedown` reveal the incoming clip from the left/top edge;
+`wipeleft`/`wipeup` reveal it from the right/bottom. `slideright`/`slideup`
+slide the incoming clip in from the left/bottom. `zoomin` fades the incoming
+clip in while shrinking it from 125% to 100%.
 
 ### Audio
 

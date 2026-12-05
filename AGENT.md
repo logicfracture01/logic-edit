@@ -110,6 +110,10 @@ logic-edit check
 | `restore <name>` | `{restored,clips}` |
 | `marker add 1:30 --name beat` | `{id,time,name}` |
 | `marker list` | array of markers |
+| `transition 1 0.5 --type fade` | `{after,type,duration,total}`; clip id or 1-based index |
+| `transition 1 --off` | `{transitions,types,removed}` |
+| `transition` / `transition list` | `{transitions,types}` |
+| `transition --clear` | `{transitions:[],types}` |
 
 Time syntax: `2.5`, `1:30`, `00:01:02.500`.
 
@@ -324,8 +328,15 @@ Validation (`check`, every save):
 - each clip has a non-empty `id`, `duration > 0`, known `type`.
 - non-colour clips need a non-empty `src`.
 
-Unknown fields are preserved. `transitions` may exist but the native compositor
-does not apply them yet.
+Unknown fields are preserved.
+
+`transitions` holds `{"after": "<clip id>", "type": "...", "duration": s}`.
+A transition overlaps the following clip by `duration` (max 90% of the shorter
+neighbour); `start` values, timeline duration and frame counts all account for
+that overlap. Supported types: `fade`, `crossfade`, `dissolve`, `fadeblack`,
+`fadewhite`, `wipeleft|right|up|down`, `slideleft|right|up|down`, `circleopen`,
+`circleclose`, `zoomin`. Any other type fails rendering with `E_INVALID`, so an
+old JS project never renders as a silent hard cut.
 
 ## 7. Recipes
 
@@ -382,7 +393,8 @@ logic-edit jobs resume "$ID"
 | MJPEG AVI encode | full (`--codec mjpeg`) | baseline 4:4:4 JPEG, quality 85 |
 | Animations with H.264/VP9 | not yet | `E_FORMAT`; use `.apng`/`.gif`/`.avi` |
 | Video decode (mp4/mov/mkv/webm) | not yet | `E_MEDIA`; transcode externally first |
-| Transitions/text | not yet | static clips only |
+| Transitions | native blend (`transition`) | 16 types; see `transition list` |
+| Text/titles | not yet | `E_INVALID`; burn text outside the editor for now |
 
 Error codes: `E_USAGE` (2), `E_INVALID`, `E_NOT_FOUND`, `E_CONFLICT`, `E_IO`,
 `E_MEDIA`, `E_FORMAT` (all 1). Always print the envelope verbatim; do not
