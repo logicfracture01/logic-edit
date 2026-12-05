@@ -320,7 +320,9 @@ pub fn run(args: &[String]) -> Result<Option<Json>> {
             ])?;
             let mut p = project_from_flags(&f)?;
             let duration = f
-                .num("duration")?
+                .value("duration")
+                .map(parse_time)
+                .transpose()?
                 .ok_or_else(|| LogicError::usage("add needs --duration (seconds or mm:ss)"))?;
             let ty = f.value("type").or(if f.value("color").is_some() {
                 Some("color")
@@ -332,8 +334,8 @@ pub fn run(args: &[String]) -> Result<Option<Json>> {
             if let Some(v) = f.value("color") {
                 clip.set("color", Json::str(v));
             }
-            if let Some(v) = f.num("in")? {
-                clip.set("in", Json::num(v));
+            if let Some(v) = f.value("in") {
+                clip.set("in", Json::num(parse_time(v)?));
             }
             if let Some(v) = f.num("speed")? {
                 if v <= 0.0 {
@@ -560,22 +562,24 @@ fn audio_cmd(f: &Flags, rest: &[String]) -> Result<Option<Json>> {
             let duration = f.value("duration").map(parse_time).transpose()?;
             let volume = f.num("volume")?.unwrap_or(1.0);
             let pan = f.num("pan")?.unwrap_or(0.0);
-            let track = f.value("track").and_then(|v| v.parse().ok()).unwrap_or(2);
+            let track = match f.value("track") {
+                Some(v) => v
+                    .parse::<i64>()
+                    .map_err(|_| LogicError::usage("--track needs an integer"))?,
+                None => 2,
+            };
             p.snapshot()?;
-            let mut ov = crate::audio::add_overlay(
-                &mut p, src, start, in_point, duration, volume, pan, track,
+            let ov = crate::audio::add_overlay_opts(
+                &mut p,
+                src,
+                start,
+                in_point,
+                duration,
+                volume,
+                pan,
+                track,
+                f.has("mute"),
             )?;
-            if f.has("mute") {
-                ov.set("mute", Json::Bool(true));
-                if let Some(list) = p.data.get_mut("audioOverlays").and_then(|v| v.as_arr_mut()) {
-                    if let Some(last) = list
-                        .iter_mut()
-                        .find(|x| x.get("src").and_then(|v| v.as_str()) == ov.get("src").and_then(|v| v.as_str()))
-                    {
-                        last.set("mute", Json::Bool(true));
-                    }
-                }
-            }
             p.save()?;
             Ok(Some(ov))
         }
@@ -656,8 +660,11 @@ fn audio_cmd(f: &Flags, rest: &[String]) -> Result<Option<Json>> {
                 .get_mut("audioOverlays")
                 .and_then(|v| v.as_arr_mut())
                 .ok_or_else(|| LogicError::not_found("no audio tracks"))?;
+            if n == 0 || n > list.len() {
+                return Err(LogicError::not_found(format!("no audio track #{}", n)));
+            }
             let ov = list
-                .get_mut(n.saturating_sub(1))
+                .get_mut(n - 1)
                 .ok_or_else(|| LogicError::not_found(format!("no audio track #{}", n)))?;
             ov.set(key, Json::num(value));
             let out = ov.clone();
@@ -877,6 +884,19 @@ fn render_cmd(f: &Flags, rest: &[String]) -> Result<Option<Json>> {
     let info = limits::SystemInfo::detect();
     let plan = limits::plan(&info, &opts)?;
 
+    // --time selects one still frame; --range selects a span for animations and
+    // audio. Reject the nonsensical combination instead of silently ignoring it.
+    let still = crate::render::target_is_still(&out)?;
+    if f.value("time").is_some() && !still {
+        return Err(LogicError::usage(
+            "--time is only for a single image output (png/jpg/bmp/ppm)",
+        ));
+    }
+    if f.value("range").is_some() && still {
+        return Err(LogicError::usage(
+            "--range is for animations and wav; use --time for a still image",
+        ));
+    }
     let mut render_opts = crate::render::RenderOptions::from_flags(&out);
     if let Some(v) = f.value("time") {
         render_opts.time = parse_time(v)?;

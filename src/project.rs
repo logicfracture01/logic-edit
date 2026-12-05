@@ -300,8 +300,8 @@ impl Project {
         Some((kind.to_string(), duration))
     }
 
-    /// Replace the transition after `after`. Duration is clamped to 90% of the
-    /// shorter adjacent clip.
+    /// Replace the transition after `after`. Duration must fit inside 90% of
+    /// the shorter adjacent clip; longer values are rejected.
     pub fn set_transition(&mut self, after: &str, kind: &str, duration: f64) -> Result<Json> {
         if !crate::transition::supported(kind) {
             return Err(LogicError::invalid(format!(

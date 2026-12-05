@@ -171,6 +171,21 @@ pub fn add_overlay(
     pan: f64,
     track: i64,
 ) -> Result<Json> {
+    add_overlay_opts(project, src, start, in_point, duration, volume, pan, track, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn add_overlay_opts(
+    project: &mut Project,
+    src: &str,
+    start: f64,
+    in_point: f64,
+    duration: Option<f64>,
+    volume: f64,
+    pan: f64,
+    track: i64,
+    mute: bool,
+) -> Result<Json> {
     let abs = project.resolve(src);
     let data = std::fs::read(&abs)
         .map_err(|e| LogicError::new("E_MEDIA", format!("cannot read audio {}: {}", abs.display(), e)))?;
@@ -209,6 +224,9 @@ pub fn add_overlay(
     ov.set("pan", Json::num(round(pan)));
     ov.set("track", Json::Int(track));
     ov.set("label", Json::str(src));
+    if mute {
+        ov.set("mute", Json::Bool(true));
+    }
     let list = project
         .data
         .get_mut("audioOverlays")

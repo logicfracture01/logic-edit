@@ -59,6 +59,20 @@
 - `jobs resume` and `--force` reuse intact frames from the fingerprint-matched
   cache instead of re-rendering them; the journal marks every finished step and
   fails the remaining steps on error, never leaving one stuck in `running`.
+- APNG/AVI/GIF encode to a temporary sibling and rename only after a clean
+  flush, so a failed or interrupted encode never truncates an existing output.
+- A single render is capped at 10 million frames, so a corrupt duration/fps
+  cannot build a multi-billion-entry frame path vector.
+- `--out frames/frame_%06d.png` (and other `%0Nd` tokens) is recognised as a
+  PNG sequence. Previously only `%d` was detected, so `%06d` was treated as one
+  still and a nested `%06d.png/` directory was created.
+- `add --duration` accepts `mm:ss` as its error message always promised, and
+  `--in` rejects negative or non-finite values.
+- `audio add --mute` mutes the track that was just inserted (not an earlier
+  track that happens to use the same file); `--track` rejects non-integers and
+  `audio volume|pan 0` is rejected instead of editing track 1.
+- `--time` is rejected for animation/WAV targets and `--range` for a single
+  still, instead of being silently ignored.
 
 ## 0.0.2 — 2026-12-05
 

@@ -65,8 +65,16 @@ enum Format {
     Sequence,
 }
 
+/// True when the target is a single still image (one frame selected by --time).
+pub fn target_is_still(out: &str) -> Result<bool> {
+    Ok(matches!(
+        format_for(out)?,
+        Format::Png | Format::Jpeg | Format::Bmp | Format::Ppm
+    ))
+}
+
 fn format_for(out: &str) -> Result<Format> {
-    if out.contains("%d") || out.ends_with('/') || Path::new(out).extension().is_none() {
+    if frame_token(out).is_some() || out.ends_with('/') || Path::new(out).extension().is_none() {
         return Ok(Format::Sequence);
     }
     let ext = Path::new(out)
@@ -1061,8 +1069,13 @@ fn render_wav(project: &Project, opts: &RenderOptions, from: f64, to: f64) -> Re
     Ok((audio.frames() as u64, "wav".to_string()))
 }
 
+/// Upper bound on frames from one render. A sane 2 h at 120 fps is 864k; this
+/// keeps a corrupt duration/fps from building a multi-billion-entry path vector.
+const MAX_FRAMES: f64 = 10_000_000.0;
+
 fn frame_count(from: f64, to: f64, fps: f64) -> u32 {
-    (((to - from) * fps).ceil() as u32).max(1)
+    let n = ((to - from) * fps).ceil().max(1.0);
+    n.min(MAX_FRAMES) as u32
 }
 
 fn render_apng(
@@ -1082,7 +1095,8 @@ fn render_apng(
     let paths = prepare_frames(
         project, sched, opts, width, height, fps, from, frames, progress, workers,
     )?;
-    let file = File::create(&out).map_err(|e| LogicError::io(format!("cannot create output: {}", e)))?;
+    let tmp = temp_sibling(&out);
+    let file = File::create(&tmp).map_err(|e| LogicError::io(format!("cannot create output: {}", e)))?;
     let mut writer = ApngAnimation::new(BufWriter::new(file), width, height, fps, frames)?;
     for p in &paths {
         let img = png::decode(&fs::read(p).map_err(|e| LogicError::io(format!("cache read: {}", e)))?)?;
@@ -1092,6 +1106,8 @@ fn render_apng(
     buffered
         .flush()
         .map_err(|e| LogicError::io(format!("apng flush: {}", e)))?;
+    drop(buffered);
+    commit_output(&tmp, &out)?;
     clear_cache(&paths);
     Ok((frames as u64, "apng".to_string()))
 }
@@ -1116,8 +1132,9 @@ fn render_avi(
         let paths = prepare_jpeg_frames(
             project, sched, opts, width, height, fps, from, frames, progress, workers,
         )?;
+        let tmp = temp_sibling(&out);
         let file =
-            File::create(&out).map_err(|e| LogicError::io(format!("cannot create output: {}", e)))?;
+            File::create(&tmp).map_err(|e| LogicError::io(format!("cannot create output: {}", e)))?;
         let mut writer = MjpegAviWriter::new_with_audio(
             BufWriter::new(file),
             width,
@@ -1135,14 +1152,17 @@ fn render_avi(
         buffered
             .flush()
             .map_err(|e| LogicError::io(format!("avi flush: {}", e)))?;
+        drop(buffered);
+        commit_output(&tmp, &out)?;
         clear_cache(&paths);
         return Ok((frames as u64, "avi".to_string()));
     }
     let paths = prepare_frames(
         project, sched, opts, width, height, fps, from, frames, progress, workers,
     )?;
+    let tmp = temp_sibling(&out);
     let file =
-        File::create(&out).map_err(|e| LogicError::io(format!("cannot create output: {}", e)))?;
+        File::create(&tmp).map_err(|e| LogicError::io(format!("cannot create output: {}", e)))?;
     let mut writer =
         AviWriter::new_with_audio(BufWriter::new(file), width, height, fps, frames, audio)?;
     for p in &paths {
@@ -1153,6 +1173,8 @@ fn render_avi(
     buffered
         .flush()
         .map_err(|e| LogicError::io(format!("avi flush: {}", e)))?;
+    drop(buffered);
+    commit_output(&tmp, &out)?;
     clear_cache(&paths);
     Ok((frames as u64, "avi".to_string()))
 }
@@ -1223,8 +1245,9 @@ fn render_gif(
             return Err(e);
         }
     }
+    let tmp = temp_sibling(&out);
     let mut file = BufWriter::new(
-        File::create(&out).map_err(|e| LogicError::io(format!("cannot create output: {}", e)))?,
+        File::create(&tmp).map_err(|e| LogicError::io(format!("cannot create output: {}", e)))?,
     );
     file.write_all(&media::gif::encode_header(width, height, true)?)
         .map_err(|e| LogicError::io(format!("gif header: {}", e)))?;
@@ -1238,6 +1261,8 @@ fn render_gif(
         .map_err(|e| LogicError::io(format!("gif trailer: {}", e)))?;
     file.flush()
         .map_err(|e| LogicError::io(format!("gif flush: {}", e)))?;
+    drop(file);
+    commit_output(&tmp, &out)?;
     clear_cache(&paths);
     Ok((frames as u64, "gif".to_string()))
 }
@@ -1286,7 +1311,7 @@ fn render_sequence(
     workers: usize,
 ) -> Result<(u64, String)> {
     let frames = frame_count(from, to, fps);
-    let pattern = if opts.out.contains("%d") {
+    let pattern = if frame_token(&opts.out).is_some() {
         project.resolve(&opts.out)
     } else {
         project.resolve(&opts.out).join("%06d.png")
@@ -1339,14 +1364,42 @@ fn sequence_stamp(dir: &Path, opts: &RenderOptions) -> PathBuf {
     dir.join(format!(".logic-edit-{}-render.json", sequence_tag(&opts.out)))
 }
 
+/// Find a printf-style frame token (`%d`, `%06d`, `%03d`, ...) in `text`.
+/// Returns `(byte_start, byte_end, width)`; width 0 means the default 6 digits.
+fn frame_token(text: &str) -> Option<(usize, usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let mut j = i + 1;
+            let mut width = 0usize;
+            let mut digits = false;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                digits = true;
+                width = width.saturating_mul(10).saturating_add((bytes[j] - b'0') as usize);
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'd' {
+                return Some((i, j + 1, if digits { width } else { 0 }));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 fn frame_path(pattern: &Path, n: u32) -> PathBuf {
     let text = pattern.to_string_lossy();
-    if text.contains("%d") {
-        PathBuf::from(text.replace("%d", &format!("{:06}", n)))
-    } else if text.contains("%06d") {
-        PathBuf::from(text.replace("%06d", &format!("{:06}", n)))
-    } else {
-        pattern.to_path_buf()
+    match frame_token(&text) {
+        Some((start, end, width)) => {
+            let number = if width == 0 {
+                format!("{:06}", n)
+            } else {
+                format!("{:0width$}", n, width = width)
+            };
+            PathBuf::from(format!("{}{}{}", &text[..start], number, &text[end..]))
+        }
+        None => pattern.to_path_buf(),
     }
 }
 
@@ -1402,6 +1455,19 @@ fn progress_tick(enabled: bool, done: u64, total: u64) {
     if pct != prev || done == total {
         eprintln!("render {}% ({}/{})", pct, done, total);
     }
+}
+
+/// Temp path next to `out`, so a failed streaming encode never truncates an
+/// existing good output. The name is deterministic, so a crashed run's orphan
+/// temp is replaced by the next attempt.
+fn temp_sibling(out: &Path) -> PathBuf {
+    let mut name = out.file_name().map(|s| s.to_os_string()).unwrap_or_default();
+    name.push(".tmp");
+    out.with_file_name(name)
+}
+
+fn commit_output(tmp: &Path, out: &Path) -> Result<()> {
+    fs::rename(tmp, out).map_err(|e| LogicError::io(format!("cannot commit output: {}", e)))
 }
 
 fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
@@ -1703,6 +1769,26 @@ mod tests {
     }
 
     #[test]
+    fn printf_sequence_patterns_are_sequences() {
+        let dir = tempdir();
+        let p = still_project(&dir);
+        let mut opts = RenderOptions::from_flags("shots/frame_%06d.png");
+        opts.to = 0.3;
+        let r = render(&p, &opts, &plan(), false).unwrap();
+        assert_eq!(r.format, "sequence");
+        assert!(dir.join("shots/frame_000001.png").exists());
+        assert!(
+            !dir.join("shots/frame_%06d.png").is_dir(),
+            "pattern must not become a literal directory"
+        );
+        let mut narrow = RenderOptions::from_flags("shots/f%03d.png");
+        narrow.to = 0.2;
+        render(&p, &narrow, &plan(), false).unwrap();
+        assert!(dir.join("shots/f001.png").exists());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn sequence_resumes() {
         let dir = tempdir();
         let p = still_project(&dir);
@@ -1819,6 +1905,17 @@ mod tests {
         clip.set("transform", tr);
         assert_eq!(transform_number(clip.get("transform"), "opacity", 0.5), Some(0.5));
         assert_eq!(transform_number(clip.get("transform"), "opacity", -1.0), Some(0.0));
+    }
+
+    #[test]
+    fn still_target_detection() {
+        assert!(target_is_still("a.png").unwrap());
+        assert!(target_is_still("a.jpg").unwrap());
+        assert!(target_is_still("a.bmp").unwrap());
+        assert!(!target_is_still("a.avi").unwrap());
+        assert!(!target_is_still("a.gif").unwrap());
+        assert!(!target_is_still("frames/%06d.png").unwrap());
+        assert!(!target_is_still("a.wav").unwrap());
     }
 
     #[test]
