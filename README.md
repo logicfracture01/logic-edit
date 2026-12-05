@@ -291,7 +291,8 @@ low-RAM machines; the engine also sizes its own buffers from the plan.
 - Transforms: `x`/`y` accept pixels (`"120"`), percentages (`"50%"`) or names
   (`left`, `center`, `right`, `top`, `bottom`). `scale` accepts a number or
   `"150%"`. `opacity` is 0..1. `rotate` is degrees. Keyframes interpolate
-  linearly over clip-local time.
+  linearly over clip-local time; `transform.easing.<prop>` accepts `smooth`
+  (smoothstep) or `hold` (step) as well.
 - Unknown fields are preserved on save.
 - Saves are atomic and mirrored to `.logic-edit/autosave.json`.
 
